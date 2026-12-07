@@ -50,8 +50,9 @@ class action_dispatcher
   public:
     using send_handler = std::function<void(const std::string&)>;
     using dispose_handler = std::function<bool(const std::string&, const std::string&)>;
+    using release_handler = std::function<void(const std::string&)>;
 
-    explicit action_dispatcher(send_handler send);
+    explicit action_dispatcher(send_handler send, release_handler release = {});
     ~action_dispatcher();
 
     boost::json::value request(boost::json::object request, std::chrono::milliseconds timeout);
@@ -65,6 +66,7 @@ class action_dispatcher
     };
 
     send_handler send_;
+    release_handler release_;
     std::atomic_uint64_t next_request_id_{0};
     std::mutex mutex_;
     std::condition_variable ready_condition_;

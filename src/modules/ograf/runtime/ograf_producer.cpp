@@ -19,8 +19,13 @@
 #include "ograf_host.h"
 
 #include <common/env.h>
-#include <common/executor.h>
+#include <common/log.h>
+#include <common/os/thread.h>
 #include <common/utf.h>
+
+#ifdef _WIN32
+#include <common/os/windows/windows.h>
+#endif
 
 #include <boost/json/array.hpp>
 #include <boost/log/trivial.hpp>
@@ -29,13 +34,16 @@
 #include <boost/uuid/uuid_io.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -44,23 +52,107 @@ namespace caspar::ograf {
 
 namespace {
 
-std::mutex                cleanup_mutex;
-std::unique_ptr<executor> cleanup_worker;
-std::atomic_bool          producer_shutdown{false};
-bool                      cleanup_drained = false;
+using namespace std::chrono_literals;
+
+class cleanup_queue
+{
+  public:
+    cleanup_queue() : worker_([this] { run(); }) {}
+
+    ~cleanup_queue()
+    {
+        {
+            std::lock_guard lock(mutex_);
+            draining_ = true;
+        }
+        changed_.notify_one();
+        worker_.join();
+    }
+
+    void push(std::function<void()> task, const std::chrono::milliseconds delay)
+    {
+        {
+            std::lock_guard lock(mutex_);
+            jobs_.emplace(clock::now() + delay, std::move(task));
+        }
+        changed_.notify_one();
+    }
+
+  private:
+    using clock = std::chrono::steady_clock;
+
+    void run()
+    {
+        set_thread_name(L"OGraf cleanup");
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (jobs_.empty()) {
+                if (draining_) return;
+                changed_.wait(lock);
+                continue;
+            }
+
+            const auto first = jobs_.begin();
+            const auto due = first->first;
+            if (!draining_ && clock::now() < due) {
+                changed_.wait_until(lock, due);
+                continue;
+            }
+
+            auto task = std::move(first->second);
+            jobs_.erase(first);
+            lock.unlock();
+            try {
+                task();
+            } catch (...) {
+                CASPAR_LOG_CURRENT_EXCEPTION();
+            }
+            task = {};
+            lock.lock();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::multimap<clock::time_point, std::function<void()>> jobs_;
+    bool draining_ = false;
+    std::thread worker_;
+};
+
+std::mutex                     cleanup_mutex;
+std::unique_ptr<cleanup_queue> cleanup_worker;
+std::atomic_bool               producer_shutdown{false};
+bool                          cleanup_drained = false;
+
+struct host_packages
+{
+    std::mutex mutex;
+    std::map<std::string, std::shared_ptr<const void>> entries;
+};
+
+bool schedule_ograf_cleanup(std::function<void()>&& task, const std::chrono::milliseconds delay)
+{
+    std::lock_guard lock(cleanup_mutex);
+    if (cleanup_drained || (delay != 0ms && producer_shutdown.load())) return false;
+    if (!cleanup_worker) cleanup_worker = std::make_unique<cleanup_queue>();
+    cleanup_worker->push(std::move(task), delay);
+    return true;
+}
 
 void defer_ograf_cleanup(std::function<void()> cleanup)
 {
-    {
-        std::lock_guard lock(cleanup_mutex);
-        if (!cleanup_drained) {
-            if (!cleanup_worker)
-                cleanup_worker = std::make_unique<executor>(L"OGraf cleanup");
-            cleanup_worker->begin_invoke(std::move(cleanup));
-            return;
-        }
-    }
-    cleanup();
+    if (!schedule_ograf_cleanup(std::move(cleanup), 0ms)) cleanup();
+}
+
+bool retryable_cleanup_error(const std::error_code& error)
+{
+#ifdef _WIN32
+    return error.category() == std::system_category() &&
+           (error.value() == ERROR_ACCESS_DENIED || error.value() == ERROR_SHARING_VIOLATION ||
+            error.value() == ERROR_LOCK_VIOLATION);
+#else
+    return false;
+#endif
 }
 
 bool is_unreserved_url_character(const unsigned char character)
@@ -95,13 +187,20 @@ std::string file_url(const std::filesystem::path& path)
 #endif
 }
 
-std::string content_hash(const std::string_view content)
+constexpr std::uint64_t initial_content_hash = 14695981039346656037ULL;
+
+std::uint64_t hash_bytes(std::uint64_t hash, const std::string_view content)
 {
-    std::uint64_t hash = 14695981039346656037ULL;
     for (const auto character : content) {
         hash ^= static_cast<unsigned char>(character);
         hash *= 1099511628211ULL;
     }
+    return hash;
+}
+
+std::string content_hash(const std::string_view content)
+{
+    auto hash = hash_bytes(initial_content_hash, content);
 
     static constexpr auto digits = "0123456789abcdef";
     std::string           result(16, '0');
@@ -110,6 +209,20 @@ std::string content_hash(const std::string_view content)
         hash >>= 4;
     }
     return result;
+}
+
+std::uint64_t file_hash(const std::filesystem::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw bridge_error("Could not read an OGraf package asset");
+    std::array<char, 64 * 1024> buffer;
+    auto hash = initial_content_hash;
+    do {
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        hash = hash_bytes(hash, {buffer.data(), static_cast<std::size_t>(input.gcount())});
+    } while (input);
+    if (!input.eof() || input.bad()) throw bridge_error("Could not finish reading an OGraf package asset");
+    return hash;
 }
 
 bool file_has_content(const std::filesystem::path& path, const std::string_view expected)
@@ -122,13 +235,15 @@ bool file_has_content(const std::filesystem::path& path, const std::string_view 
     return actual == expected;
 }
 
-std::wstring embedded_host_url()
+const std::filesystem::path& embedded_host_path()
 {
-    static const auto url = [] {
+    static const auto path = [] {
         const std::string_view content(
             reinterpret_cast<const char*>(host::document), sizeof(host::document) - 1);
-        const auto directory = std::filesystem::path(env::data_folder()) / L"ograf-runtime";
+        const auto directory = std::filesystem::weakly_canonical(
+            std::filesystem::absolute(std::filesystem::path(env::data_folder()) / L"ograf-runtime"));
         const auto target    = directory / u16("host-" + content_hash(content) + ".html");
+        const auto native_target = target;
 
         std::error_code error;
         std::filesystem::create_directories(directory, error);
@@ -136,12 +251,12 @@ std::wstring embedded_host_url()
             throw bridge_error("Could not create OGraf runtime directory: " + error.message());
         }
 
-        if (!std::filesystem::exists(target, error)) {
+        if (!std::filesystem::exists(native_target, error)) {
             if (error) {
                 throw bridge_error("Could not inspect OGraf host resource: " + error.message());
             }
 
-            auto temporary = target;
+            auto temporary = native_target;
             temporary += u16(".tmp-" + std::to_string(
                 std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
                 std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
@@ -156,7 +271,7 @@ std::wstring embedded_host_url()
                 }
             }
 
-            std::filesystem::rename(temporary, target, error);
+            std::filesystem::rename(temporary, native_target, error);
             if (error) {
                 std::error_code ignored;
                 std::filesystem::remove(temporary, ignored);
@@ -168,9 +283,9 @@ std::wstring embedded_host_url()
             throw bridge_error("Embedded OGraf host resource is corrupt");
         }
 
-        return u16(file_url(target));
+        return target;
     }();
-    return url;
+    return path;
 }
 
 std::chrono::milliseconds configured_timeout(const std::wstring& key, const int fallback)
@@ -197,6 +312,99 @@ boost::json::object render_characteristics(const core::video_format_desc& format
 
 } // namespace
 
+
+struct ograf_producer::package_cache
+{
+    const std::filesystem::path path;
+
+    ~package_cache()
+    {
+        std::error_code error;
+        // Every live snapshot and queued retirement keeps this private cache alive.
+        std::filesystem::remove_all(path, error);
+        if (error) {
+            CASPAR_LOG(warning) << L"[ograf] Could not finish cleaning private package cache: " << path.wstring()
+                                << L" (" << error.value() << L")";
+        }
+    }
+};
+
+struct ograf_producer::package_entry
+{
+    const std::map<std::filesystem::path, std::uint64_t> files;
+    const std::filesystem::path path;
+    std::mutex mutex;
+    std::weak_ptr<const package_snapshot> active;
+    std::uint64_t generation = 0;
+    bool materialized = false;
+
+    package_entry(std::map<std::filesystem::path, std::uint64_t> index, std::filesystem::path location)
+        : files(std::move(index)), path(std::move(location))
+    {
+    }
+};
+
+struct ograf_producer::package_snapshot
+{
+    std::shared_ptr<package_entry> entry;
+    std::shared_ptr<const package_cache> cache;
+    std::uint64_t generation;
+
+    ~package_snapshot()
+    {
+        const auto work = std::make_shared<retirement>(std::move(entry), std::move(cache), generation);
+        defer_ograf_cleanup([work] { clean(work); });
+    }
+
+  private:
+    struct retirement
+    {
+        const std::shared_ptr<package_entry> entry;
+        const std::shared_ptr<const package_cache> cache;
+        const std::uint64_t generation;
+        std::filesystem::path retired{};
+        std::size_t next_retry = 0;
+
+        std::error_code remove(std::filesystem::path& failed_path)
+        {
+            namespace fs = std::filesystem;
+            std::error_code error;
+            if (retired.empty()) {
+                std::lock_guard lock(entry->mutex);
+                // Until rename succeeds, each attempt must still own the stable address.
+                if (entry->generation != generation || !entry->materialized) return {};
+                auto target = cache->path / boost::uuids::to_string(boost::uuids::random_generator()());
+                fs::rename(entry->path, target, error);
+                if (error && error != std::errc::no_such_file_or_directory) {
+                    // Keeping the directory intact allows an unchanged graphic to reacquire it.
+                    failed_path = entry->path;
+                    return error;
+                }
+                entry->materialized = false;
+                if (error) return {};
+                retired = std::move(target);
+            }
+
+            failed_path = retired;
+            fs::remove_all(retired, error);
+            return error;
+        }
+    };
+
+    static void clean(const std::shared_ptr<retirement>& work)
+    {
+        static constexpr std::array retry_delays{50ms, 150ms, 350ms, 700ms, 1400ms};
+        std::filesystem::path failed_path;
+        const auto error = work->remove(failed_path);
+        if (!error) return;
+        if (retryable_cleanup_error(error) && work->next_retry < retry_delays.size() &&
+            schedule_ograf_cleanup([work] { clean(work); }, retry_delays[work->next_retry++])) return;
+
+        CASPAR_LOG(warning) << L"[ograf] Could not retire package snapshot: " << failed_path.wstring()
+                            << L" (" << error.value() << L")";
+    }
+};
+
 ograf_producer::ograf_producer(const spl::shared_ptr<core::frame_factory>& frame_factory,
                                const core::video_format_desc&              format_desc)
     : format_desc_(format_desc)
@@ -212,11 +420,15 @@ ograf_producer::ograf_producer(const spl::shared_ptr<core::frame_factory>& frame
         {{"CEF", web::browser_engine_version()}},
     };
 
+    auto host_files = std::make_shared<host_packages>();
     dispatcher_ = std::make_shared<action_dispatcher>([this](const std::string& request) {
         if (!web_) {
             throw bridge_error("OGraf browser bridge is closed");
         }
         web_->execute_javascript(L"window.__casparOgraphDispatch(" + u16(request) + L");");
+    }, [host_files](const std::string& id) {
+        std::lock_guard lock(host_files->mutex);
+        host_files->entries.erase(id);
     });
 
     const auto action_timeout =
@@ -228,9 +440,13 @@ ograf_producer::ograf_producer(const spl::shared_ptr<core::frame_factory>& frame
             return dispatcher->request(std::move(request), timeout);
         },
         action_timeout,
-        dispose_timeout);
+        dispose_timeout,
+        [host_files](const std::string& id, const auto&, const auto& resources) {
+            std::lock_guard lock(host_files->mutex);
+            host_files->entries.try_emplace(id, resources);
+        });
 
-    std::weak_ptr<action_dispatcher> weak_dispatcher(dispatcher_);
+    const auto& host_path = embedded_host_path();
     const auto disposed = [runtime = std::weak_ptr(runtime_)](const std::string& id, const std::string& token) {
         const auto owner = runtime.lock();
         return owner && owner->confirm_disposed(id, token);
@@ -238,12 +454,10 @@ ograf_producer::ograf_producer(const spl::shared_ptr<core::frame_factory>& frame
     auto rendered = web::create_producer(
         frame_factory,
         format_desc,
-        embedded_host_url(),
+        u16(file_url(host_path)),
         L"ograf",
-        [weak_dispatcher, disposed](const std::string& message) {
-            if (const auto dispatcher = weak_dispatcher.lock()) {
-                dispatcher->handle_message(message, disposed);
-            }
+        [dispatcher = dispatcher_, disposed](const std::string& message) {
+            dispatcher->handle_message(message, disposed);
         },
         access_to_public_internet);
     web_ = std::shared_ptr<web::producer>(rendered);
@@ -265,31 +479,30 @@ ograf_producer::~ograf_producer()
                                     << L" while closing render target: " << u16(error.what());
             }
         }
-        runtime_.reset();
     }
     web_.reset();
     if (dispatcher_) {
         dispatcher_->cancel_all();
     }
-    if (!package_cache_.empty()) {
-        std::error_code error;
-        std::filesystem::remove_all(package_cache_, error);
-        if (error) CASPAR_LOG(warning) << L"[ograf] Could not remove package snapshots: " << u16(error.message());
-    }
+    runtime_.reset();
 }
 
-std::filesystem::path ograf_producer::snapshot_entry(const manifest& graphic)
+std::pair<std::filesystem::path, std::shared_ptr<const ograf_producer::package_snapshot>>
+ograf_producer::snapshot_entry(const manifest& graphic)
 {
     namespace fs = std::filesystem;
     std::lock_guard lock(package_mutex_);
-    const auto source = fs::canonical(graphic.manifest_path.parent_path());
+    const auto native_source = fs::canonical(graphic.manifest_path.parent_path());
+    const auto source = native_source;
     const auto relative_main = graphic.main_path.lexically_relative(source);
-    const auto cache_root = fs::weakly_canonical(fs::path(env::data_folder()) / L"ograf-runtime" / L"packages");
-    if (package_cache_.empty())
-        package_cache_ = cache_root / boost::uuids::to_string(boost::uuids::random_generator()());
+    const auto cache_root = fs::weakly_canonical(
+        fs::path(env::data_folder()) / L"ograf-runtime" / L"packages");
+    if (!package_cache_)
+        package_cache_ = std::make_shared<package_cache>(
+            cache_root / boost::uuids::to_string(boost::uuids::random_generator()()));
 
-    package_index index;
-    for (auto entry = fs::recursive_directory_iterator(source); entry != fs::recursive_directory_iterator(); ++entry) {
+    std::map<fs::path, std::uint64_t> index;
+    for (auto entry = fs::recursive_directory_iterator(native_source); entry != fs::recursive_directory_iterator(); ++entry) {
         const auto& path = entry->path();
         if (path == cache_root || entry->is_symlink()) {
             entry.disable_recursion_pending();
@@ -297,33 +510,41 @@ std::filesystem::path ograf_producer::snapshot_entry(const manifest& graphic)
         }
         if (!entry->is_regular_file()) continue;
 
-        std::ifstream input(path, std::ios::binary);
-        if (!input) throw bridge_error("Could not read an OGraf package asset");
-        const std::string bytes{std::istreambuf_iterator<char>(input), {}};
-        index.emplace(path.lexically_relative(source), content_hash(bytes));
+        index.emplace(path.lexically_relative(native_source), file_hash(path));
     }
 
-    auto& previous = packages_[source];
-    if (previous.path.empty() || previous.files != index) {
-        const auto destination = package_cache_ / boost::uuids::to_string(boost::uuids::random_generator()());
+    auto& candidates = packages_[source];
+    const auto existing = std::ranges::find_if(candidates, [&](const auto& entry) { return entry->files == index; });
+    const auto entry = existing != candidates.end() ? *existing : candidates.emplace_back(
+        std::make_shared<package_entry>(std::move(index),
+            package_cache_->path / boost::uuids::to_string(boost::uuids::random_generator()())));
+    std::lock_guard entry_lock(entry->mutex);
+    auto main = entry->path / relative_main;
+    if (const auto live = entry->active.lock()) return {std::move(main), live};
+
+    if (!entry->materialized) {
+        const auto staging = package_cache_->path / boost::uuids::to_string(boost::uuids::random_generator()());
         try {
-            for (const auto& [relative, expected_hash] : index) {
-                const auto copy = destination / relative;
+            for (const auto& [relative, expected_hash] : entry->files) {
+                const auto copy = staging / relative;
                 fs::create_directories(copy.parent_path());
-                fs::copy_file(source / relative, copy);
-                std::ifstream input(copy, std::ios::binary);
-                const std::string bytes{std::istreambuf_iterator<char>(input), {}};
-                if (!input || content_hash(bytes) != expected_hash)
+                fs::copy_file(native_source / relative, copy);
+                if (file_hash(copy) != expected_hash)
                     throw bridge_error("OGraf package changed while staging assets");
             }
+            fs::remove_all(entry->path);
+            fs::rename(staging, entry->path);
         } catch (...) {
             std::error_code error;
-            fs::remove_all(destination, error);
+            fs::remove_all(staging, error);
             throw;
         }
-        previous = {std::move(index), destination};
+        entry->materialized = true;
     }
-    return previous.path / relative_main;
+    const auto snapshot = std::make_shared<package_snapshot>(entry, package_cache_, ++entry->generation
+    );
+    entry->active = snapshot;
+    return {std::move(main), snapshot};
 }
 
 action_result ograf_producer::load(std::shared_ptr<const manifest> graphic,
@@ -340,14 +561,16 @@ action_result ograf_producer::load(std::shared_ptr<const manifest> graphic,
     }
 
     const auto access_to_public_internet = capabilities_.access_to_public_internet;
+    auto [entry, snapshot] = snapshot_entry(*graphic);
     return runtime_->load(
         graphic,
-        file_url(snapshot_entry(*graphic)),
+        file_url(entry),
         std::move(data),
         render_characteristics(format_desc_, access_to_public_internet),
         cg_layer,
         play_on_load,
-        std::move(accept));
+        std::move(accept),
+        std::move(snapshot));
 }
 
 action_result ograf_producer::play(const std::string& graphic_instance_id, boost::json::object params)
@@ -379,7 +602,6 @@ std::optional<graphic_instance> ograf_producer::find_by_cg_layer(const int cg_la
 {
     return runtime_->find_by_cg_layer(cg_layer);
 }
-
 
 core::draw_frame ograf_producer::receive_impl(const core::video_field field, const int nb_samples)
 {
@@ -419,7 +641,7 @@ bool ograf_producer_shutting_down() noexcept { return producer_shutdown.load(); 
 
 void drain_ograf_producers()
 {
-    std::unique_ptr<executor> worker;
+    std::unique_ptr<cleanup_queue> worker;
     {
         std::lock_guard lock(cleanup_mutex);
         cleanup_drained = true;

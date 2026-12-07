@@ -168,8 +168,10 @@ int action_error::status_code() const noexcept { return status_code_; }
 
 graphic_runtime::graphic_runtime(request_handler                 request,
                                  const std::chrono::milliseconds action_timeout,
-                                 const std::chrono::milliseconds dispose_timeout)
+                                 const std::chrono::milliseconds dispose_timeout,
+                                 retain_handler                   retain)
     : request_(std::move(request))
+    , retain_(std::move(retain))
     , action_timeout_(action_timeout)
     , dispose_timeout_(dispose_timeout)
 {
@@ -225,6 +227,7 @@ action_result graphic_runtime::load(std::shared_ptr<const manifest> graphic,
     }
 
     action_result result;
+    if (retain_ && resources) retain_(graphic_instance_id, graphic, resources);
     try {
         result = parse_result(request_(std::move(request), action_timeout_), graphic_instance_id);
     } catch (...) {

@@ -22,9 +22,11 @@
 #include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace caspar::web {
@@ -65,17 +67,14 @@ class ograf_producer final : public core::frame_producer
     bool                 is_ready() override;
 
   private:
-    std::filesystem::path snapshot_entry(const manifest& graphic);
+    struct package_cache;
+    struct package_entry;
+    struct package_snapshot;
+    std::pair<std::filesystem::path, std::shared_ptr<const package_snapshot>> snapshot_entry(const manifest& graphic);
 
     std::mutex package_mutex_;
-    std::filesystem::path package_cache_;
-    using package_index = std::map<std::filesystem::path, std::string>;
-    struct package_snapshot
-    {
-        package_index files;
-        std::filesystem::path path;
-    };
-    std::map<std::filesystem::path, package_snapshot> packages_;
+    std::shared_ptr<const package_cache> package_cache_;
+    std::map<std::filesystem::path, std::vector<std::shared_ptr<package_entry>>> packages_;
 
     core::video_format_desc                  format_desc_;
     renderer_capabilities                   capabilities_;

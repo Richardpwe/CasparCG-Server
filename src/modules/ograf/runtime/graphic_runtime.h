@@ -80,10 +80,13 @@ class graphic_runtime
   public:
     using request_handler =
         std::function<boost::json::value(boost::json::object, std::chrono::milliseconds)>;
+    using retain_handler = std::function<void(const std::string&, const std::shared_ptr<const manifest>&,
+                                              const std::shared_ptr<const void>&)>;
 
     graphic_runtime(request_handler          request,
                     std::chrono::milliseconds action_timeout,
-                    std::chrono::milliseconds dispose_timeout);
+                    std::chrono::milliseconds dispose_timeout,
+                    retain_handler            retain = {});
 
     action_result load(std::shared_ptr<const manifest> graphic,
                        std::string                     module_url,
@@ -148,6 +151,7 @@ class graphic_runtime
     };
 
     request_handler request_;
+    retain_handler retain_;
     std::chrono::milliseconds action_timeout_;
     std::chrono::milliseconds dispose_timeout_;
 

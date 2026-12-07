@@ -56,7 +56,7 @@ function colorCounts(pixels) {
     return counts;
 }
 
-export async function withPlayout({exe, workDir, ffmpeg, videoMode, setup, cachePath, expectCefReady = true}, test) {
+export async function withPlayout({exe, workDir, ffmpeg, videoMode, setup, cachePath, expectCefReady = true, ografTimeouts}, test) {
     const work = resolve(workDir);
     await mkdir(work, {recursive: true});
     assert.deepEqual(await readdir(work), [], 'Use a fresh output directory for each run');
@@ -87,10 +87,14 @@ export async function withPlayout({exe, workDir, ffmpeg, videoMode, setup, cache
     }
     const xmlPath = name => resolve(work, name).replaceAll('\\', '/').replaceAll('&', '&amp;').replaceAll('<', '&lt;') + '/';
     const config = join(work, 'casparcg.config');
+    const ograf = ografTimeouts
+        ? `<ograf><action-timeout-ms>${ografTimeouts.actionMs}</action-timeout-ms><dispose-timeout-ms>${ografTimeouts.disposeMs}</dispose-timeout-ms></ograf>`
+        : '';
     await writeFile(config, `<configuration>
 <paths>${['media','log','data','template'].map(name => `<${name}-path>${xmlPath(name)}</${name}-path>`).join('')}</paths>
 <channels><channel><video-mode>${videoMode}</video-mode></channel></channels>
 <controllers>${ports.map(port => `<tcp><host>127.0.0.1</host><port>${port}</port><protocol>AMCP</protocol></tcp>`).join('')}</controllers>
+${ograf}
 <html><enable-gpu>${windows}</enable-gpu>${windows ? '<angle-backend>d3d11</angle-backend>' : ''}${cachePath ? `<cache-path>${xmlPath(cachePath)}</cache-path>` : ''}</html>
 </configuration>`);
     const logPath = join(work, 'server.log');
@@ -130,7 +134,8 @@ export async function withPlayout({exe, workDir, ffmpeg, videoMode, setup, cache
         await eventually(() => amcp('PING'), 30000);
         await seenInLog(expectCefReady ? /\[web\] Using CEF [0-9]+\./ : /\[web\] Failed to initialize CEF/);
         if (windows) await seenInLog(/D3D11: Selected adapter:/);
-        await test({amcp, capture, seenInLog});
+        const otherAmcp = (message, status) => command(ports[1], message, status);
+        await test({amcp, otherAmcp, capture, seenInLog});
     }
     let testError;
     try {

@@ -470,6 +470,7 @@ class renderer_client
         CASPAR_ASSERT(CefCurrentlyOn(TID_UI));
 
         browser_ = nullptr;
+        message_handler_ = {};
     }
 
     bool DoClose(CefRefPtr<CefBrowser> browser) override

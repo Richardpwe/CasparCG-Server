@@ -362,17 +362,23 @@
             instances.get(instance.id) === instance && !discarding.has(instance.id)) {
             forgetInstance(instance.id, instance);
             send({type: "disposed", graphicInstanceId: instance.id, disposeToken: request.params?.disposeToken});
+            releaseWhenIdle(instance);
         }
         return result;
     }
 
     function releaseWhenIdle(instance, after) {
         const id = instance.id;
+        if (!after && instance.runningActions.size === 0) {
+            send({type: "released", graphicInstanceId: id});
+            return;
+        }
         const cleanup = Promise.resolve(after).catch(() => {})
             .then(() => Promise.allSettled(instance.runningActions)).then(() => {
-            discarding.delete(id);
-            return {statusCode: 200};
-        });
+                discarding.delete(id);
+                send({type: "released", graphicInstanceId: id});
+                return {statusCode: 200};
+            });
         discarding.set(id, cleanup);
         return cleanup;
     }
@@ -382,7 +388,10 @@
         const pending = discarding.get(id);
         if (pending) return pending;
         const instance = instances.get(id);
-        if (!instance) return {statusCode: 200};
+        if (!instance) {
+            send({type: "released", graphicInstanceId: id});
+            return {statusCode: 200};
+        }
         forgetInstance(id, instance);
         const released = instance.element && instance.loaded ? disposeOnce(instance) : instance.moduleLoad;
         return releaseWhenIdle(instance, released);

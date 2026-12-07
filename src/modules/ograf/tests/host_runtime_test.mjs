@@ -25,6 +25,7 @@ const sharedEntryPaths = ["a", "b"].map(id => path.join(tmpdir(), `casparcg-ogra
 const responses = [];
 const readyMessages = [];
 const disposedMessages = [];
+const releaseMessages = [];
 const calls = [];
 const created = [];
 const definitions = new Map();
@@ -92,6 +93,8 @@ globalThis.casparNative = {
         } else if (message.type === "disposed") {
             assert.ok(!root.children.some(child => child.children[0]?.dataset.graphicInstanceId === message.graphicInstanceId));
             disposedMessages.push(message);
+        } else if (message.type === "released") {
+            releaseMessages.push(message.graphicInstanceId);
         } else {
             responses.push(message);
         }
@@ -281,8 +284,10 @@ ${graphicModule}
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(responses.length, 12);
     assert.equal(root.children.length, 0);
+    assert.ok(!releaseMessages.includes("late-load"));
     releaseLoad();
     await Promise.all([waitForResponseCount(14), disposedPromise]);
+    assert.ok(releaseMessages.includes("late-load"));
     assert.equal(responses.find(response => response.requestId === "late-load").ok, false);
     assert.equal(calls.filter(([operation, id]) => operation === "dispose" && id === "late-load").length, 1);
 
@@ -811,12 +816,19 @@ ${graphicModule}
             assert.ok(!root.children.includes(container));
             assert.ok((await reply(dispatch("dispose", {disposeToken}, fields))).ok);
             assert.equal(confirmations().length, 1);
+            assert.ok(!releaseMessages.includes(graphicInstanceId));
         } else {
             assert.equal(confirmations().length, 0);
             assert.ok(root.children.includes(container));
         }
         finishUpdate({statusCode: 200});
         assert.ok((await reply(update)).ok);
+        if (outcome === "success") {
+            for (const deadline = Date.now() + 2000; !releaseMessages.includes(graphicInstanceId);) {
+                assert.ok(Date.now() < deadline, "Package release is missing after the last callback");
+                await tick();
+            }
+        }
         if (outcome !== "success") {
             element.dispose = () => ({statusCode: 200});
             assert.ok((await reply(dispatch("dispose", {disposeToken}, fields))).ok);

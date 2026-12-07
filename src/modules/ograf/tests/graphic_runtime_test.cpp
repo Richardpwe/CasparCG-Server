@@ -427,6 +427,100 @@ BOOST_AUTO_TEST_CASE(runtime_withdraws_an_exact_uuid_while_its_cg_replacement_is
     BOOST_CHECK_EQUAL_COLLECTIONS(original_operations.begin(), original_operations.end(), expected.begin(), expected.end());
 }
 
+BOOST_AUTO_TEST_CASE(runtime_active_action_holds_resources_past_successful_disposal)
+{
+    std::promise<void> playing;
+    std::promise<void> release_play;
+    const auto release = release_play.get_future().share();
+    caspar::ograf::graphic_runtime runtime([&](boost::json::object request, std::chrono::milliseconds) {
+        if (request.at("operation") == "playAction") {
+            playing.set_value();
+            if (release.wait_for(4s) != std::future_status::ready) throw std::runtime_error("Play stalled");
+        }
+        return successful_response(request);
+    }, 5s, 5s);
+
+    auto resources = std::make_shared<int>(17);
+    const std::weak_ptr<const void> pinned = resources;
+    const auto loaded = runtime.load(test_manifest(), "file:///a.mjs", {{"name", "A"}}, {}, std::nullopt, false,
+                                     {}, std::move(resources));
+    auto play = std::async(std::launch::async, [&] { return runtime.play(loaded.graphic_instance_id, {}); });
+    BOOST_REQUIRE(playing.get_future().wait_for(3s) == std::future_status::ready);
+    BOOST_TEST(runtime.dispose(loaded.graphic_instance_id).status_code == 200);
+    BOOST_TEST(!runtime.find(loaded.graphic_instance_id));
+    BOOST_TEST(!pinned.expired());
+    release_play.set_value();
+    BOOST_TEST(play.get().status_code == 200);
+    BOOST_TEST(pinned.expired());
+}
+
+BOOST_AUTO_TEST_CASE(runtime_withdraws_first_play_before_the_instance_is_published)
+{
+    const auto graphic = test_manifest();
+    const auto other_revision = test_manifest();
+    std::promise<std::string> playing;
+    std::promise<void> release_play;
+    const auto release = release_play.get_future().share();
+    std::string withdrawn;
+    caspar::ograf::graphic_runtime runtime([&](boost::json::object request, std::chrono::milliseconds) {
+        const auto& operation = request.at("operation");
+        if (operation == "playAction") {
+            playing.set_value(request.at("graphicInstanceId").as_string().c_str());
+            if (release.wait_for(4s) != std::future_status::ready) throw std::runtime_error("First Play stalled");
+        } else if (operation == "withdraw") {
+            withdrawn = request.at("graphicInstanceId").as_string().c_str();
+        }
+        return successful_response(request);
+    }, 5s, 5s);
+
+    auto active = std::async(std::launch::async, [&] {
+        return runtime.load(graphic, "file:///a.mjs", {{"name", "A"}}, {}, 7, true);
+    });
+    auto id_result = playing.get_future();
+    BOOST_REQUIRE(id_result.wait_for(3s) == std::future_status::ready);
+    const auto id = id_result.get();
+    BOOST_TEST(runtime.list().empty());
+    const auto presentation = runtime.presentation_ids(graphic);
+    BOOST_REQUIRE_EQUAL(presentation.size(), 1u);
+    BOOST_TEST(presentation.front() == id);
+    BOOST_TEST(runtime.presentation_ids(other_revision).empty());
+    runtime.withdraw(id);
+    BOOST_TEST(withdrawn == id);
+    release_play.set_value();
+
+    BOOST_CHECK_THROW(active.get(), caspar::ograf::action_error);
+    BOOST_TEST(runtime.list().empty());
+    BOOST_TEST(runtime.presentation_ids(graphic).empty());
+}
+
+BOOST_AUTO_TEST_CASE(runtime_retains_candidate_resources_until_host_discard_is_confirmed)
+{
+    bool discarding = true;
+    std::shared_ptr<const void> host_pin;
+    caspar::ograf::graphic_runtime runtime([&](boost::json::object request, std::chrono::milliseconds) -> boost::json::value {
+        const auto operation = request.at("operation");
+        if (operation == "prepare") return {{"statusCode", 422}};
+        if (operation == "discard") throw caspar::ograf::bridge_timeout("Discard acknowledgement lost");
+        if (operation == "status") {
+            return {{"statusCode", 200}, {"result", {{"state", discarding ? "discarding" : "absent"}}}};
+        }
+        return successful_response(request);
+    }, 5s, 5s, [&](const auto&, const auto&, const auto& files) { host_pin = files; });
+
+    auto resources = std::make_shared<int>(17);
+    const std::weak_ptr<const void> pinned = resources;
+    const auto rejected = runtime.load(test_manifest(), "file:///a.mjs", {{"name", "A"}}, {}, std::nullopt, false,
+                                       {}, std::move(resources));
+    BOOST_TEST(rejected.status_code == 422);
+    BOOST_TEST(!pinned.expired());
+    BOOST_CHECK_THROW(runtime.play(rejected.graphic_instance_id, {}), caspar::ograf::action_error);
+    BOOST_TEST(!pinned.expired());
+    discarding = false;
+    host_pin.reset();
+    BOOST_CHECK_THROW(runtime.play(rejected.graphic_instance_id, {}), caspar::ograf::action_error);
+    BOOST_TEST(pinned.expired());
+}
+
 BOOST_AUTO_TEST_CASE(runtime_keeps_multiple_cg_layer_owners_on_same_target)
 {
     caspar::ograf::graphic_runtime runtime(

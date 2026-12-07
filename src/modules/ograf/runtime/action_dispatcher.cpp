@@ -31,8 +31,9 @@ std::string json_string(const boost::json::object& object, const boost::json::st
 
 } // namespace
 
-action_dispatcher::action_dispatcher(send_handler send)
+action_dispatcher::action_dispatcher(send_handler send, release_handler release)
     : send_(std::move(send))
+    , release_(std::move(release))
 {
 }
 
@@ -90,6 +91,12 @@ bool action_dispatcher::handle_message(const std::string& message, const dispose
         if (id.empty() || token.empty() || !disposed) return false;
         std::lock_guard lock(mutex_);
         return !closed_ && disposed(id, token);
+    }
+    if (type == "released") {
+        const auto id = json_string(response, "graphicInstanceId");
+        if (id.empty() || !release_) return false;
+        release_(id);
+        return true;
     }
     if (type == "ready") {
         {
