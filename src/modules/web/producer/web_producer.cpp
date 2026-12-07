@@ -21,6 +21,8 @@
 
 #include "web_producer.h"
 
+#include "request_policy.h"
+
 #include <core/video_format.h>
 
 #include <core/frame/draw_frame.h>
@@ -48,6 +50,8 @@
 #include <include/cef_app.h>
 #include <include/cef_client.h>
 #include <include/cef_render_handler.h>
+#include <include/cef_request_handler.h>
+#include <include/cef_resource_request_handler.h>
 
 #include <queue>
 #include <utility>
@@ -108,9 +112,12 @@ class renderer_client
     , public CefLifeSpanHandler
     , public CefLoadHandler
     , public CefDisplayHandler
+    , public CefRequestHandler
+    , public CefResourceRequestHandler
 {
     std::wstring                        name_;
     std::wstring                        url_;
+    message_handler                     message_handler_;
     spl::shared_ptr<diagnostics::graph> graph_;
     core::monitor::state                state_;
     mutable std::mutex                  state_mutex_;
@@ -123,6 +130,7 @@ class renderer_client
     core::video_format_desc              format_desc_;
     bool                                 gpu_enabled_;
     bool                                 shared_texture_enable_;
+    bool                                 access_to_public_internet_;
     tbb::concurrent_queue<std::wstring>  javascript_before_load_;
     std::atomic<bool>                    loaded_;
     std::atomic<bool>                    not_found_;
@@ -153,14 +161,18 @@ class renderer_client
                     bool                                       gpu_enabled,
                     bool                                       shared_texture_enable,
                     std::wstring                               url,
-                    std::wstring                               name)
+                    std::wstring                               name,
+                    message_handler                            on_message,
+                    const bool                                 access_to_public_internet)
         : name_(std::move(name))
         , url_(std::move(url))
+        , message_handler_(std::move(on_message))
         , graph_(graph)
         , frame_factory_(std::move(frame_factory))
         , format_desc_(std::move(format_desc))
         , gpu_enabled_(gpu_enabled)
         , shared_texture_enable_(shared_texture_enable)
+        , access_to_public_internet_(access_to_public_internet)
 #ifdef WIN32
         , d3d_device_(accelerator::d3d::d3d_device::get_device())
 #endif
@@ -293,19 +305,19 @@ class renderer_client
         }
     }
 
-    bool OnBeforePopup(CefRefPtr<CefBrowser>          browser,
-                       CefRefPtr<CefFrame>            frame,
-                       int                            popup_id,
-                       const CefString&               target_url,
-                       const CefString&               target_frame_name,
-                       WindowOpenDisposition          target_disposition,
-                       bool                           user_gesture,
-                       const CefPopupFeatures&        popupFeatures,
-                       CefWindowInfo&                 windowInfo,
-                       CefRefPtr<CefClient>&          client,
-                       CefBrowserSettings&            settings,
-                       CefRefPtr<CefDictionaryValue>& dict,
-                       bool*                          no_javascript_access) override
+    bool OnBeforePopup(CefRefPtr<CefBrowser>                     browser,
+                       CefRefPtr<CefFrame>                       frame,
+                       int                                       popup_id,
+                       const CefString&                          target_url,
+                       const CefString&                          target_frame_name,
+                       CefLifeSpanHandler::WindowOpenDisposition target_disposition,
+                       bool                                      user_gesture,
+                       const CefPopupFeatures&                   popupFeatures,
+                       CefWindowInfo&                            windowInfo,
+                       CefRefPtr<CefClient>&                     client,
+                       CefBrowserSettings&                       settings,
+                       CefRefPtr<CefDictionaryValue>&            dict,
+                       bool*                                     no_javascript_access) override
     {
         // This blocks popup windows from opening, as they dont make sense and hit an exception in get_browser_host upon
         // closing
@@ -497,6 +509,32 @@ class renderer_client
 
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
 
+    CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+    bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request, bool, bool) override
+    {
+        return !allow_request(request);
+    }
+
+    CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(CefRefPtr<CefBrowser>,
+                                                                   CefRefPtr<CefFrame>,
+                                                                   CefRefPtr<CefRequest>,
+                                                                   bool,
+                                                                   bool,
+                                                                   const CefString&,
+                                                                   bool&) override
+    {
+        return this;
+    }
+
+    ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>,
+                                     CefRefPtr<CefFrame>,
+                                     CefRefPtr<CefRequest> request,
+                                     CefRefPtr<CefCallback>) override
+    {
+        return allow_request(request) ? RV_CONTINUE : RV_CANCEL;
+    }
+
     void OnLoadError(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame>   frame,
                      ErrorCode             errorCode,
@@ -562,6 +600,17 @@ class renderer_client
             auto msg      = log::replace_nonprintable_copy(args->GetString(1).ToWString(), L'?');
 
             BOOST_LOG_SEV(log::logger::get(), severity) << print() << L" [renderer_process] " << msg;
+            return true;
+        }
+        if (name == web::WEB_MESSAGE_NAME) {
+            if (message_handler_) {
+                try {
+                    message_handler_(message->GetArgumentList()->GetString(0).ToString());
+                } catch (...) {
+                    CASPAR_LOG_CURRENT_EXCEPTION();
+                }
+            }
+            return true;
         }
 
         return false;
@@ -602,6 +651,16 @@ class renderer_client
         audioResampler_ = nullptr;
     }
 
+    bool allow_request(const CefRefPtr<CefRequest>& request) const
+    {
+        const auto url = request->GetURL().ToString();
+        if (is_request_url_allowed(url, access_to_public_internet_)) {
+            return true;
+        }
+        CASPAR_LOG(warning) << print() << L" blocked external request: " << request->GetURL().ToWString();
+        return false;
+    }
+
     void do_execute_javascript(const std::wstring& javascript)
     {
         web::begin_invoke([this, javascript] {
@@ -628,7 +687,7 @@ class renderer_client
     IMPLEMENT_REFCOUNTING(renderer_client);
 };
 
-class renderer_producer : public core::frame_producer
+class renderer_producer : public producer
 {
     core::video_format_desc             format_desc_;
     const std::wstring                  url_;
@@ -641,7 +700,9 @@ class renderer_producer : public core::frame_producer
     renderer_producer(const spl::shared_ptr<core::frame_factory>& frame_factory,
                       const core::video_format_desc&              format_desc,
                       std::wstring                                url,
-                      std::wstring                                name)
+                      std::wstring                                name,
+                      message_handler                             on_message,
+                      const bool                                  access_to_public_internet)
         : format_desc_(format_desc)
         , url_(std::move(url))
         , name_(std::move(name))
@@ -649,7 +710,15 @@ class renderer_producer : public core::frame_producer
         invoke([&] {
             auto gpu = is_gpu_shared_texture_enabled();
 
-            client_ = new renderer_client(frame_factory, graph_, format_desc, gpu.first, gpu.second, url_, name_);
+            client_ = new renderer_client(frame_factory,
+                                          graph_,
+                                          format_desc,
+                                          gpu.first,
+                                          gpu.second,
+                                          url_,
+                                          name_,
+                                          std::move(on_message),
+                                          access_to_public_internet);
 
             CefWindowInfo window_info;
             window_info.bounds.width                 = format_desc.square_width;
@@ -713,10 +782,17 @@ class renderer_producer : public core::frame_producer
         if (javascript == L"RELOAD") {
             client_->reload();
         } else {
-            client_->execute_javascript(javascript);
+            execute_javascript(javascript);
         }
 
         return make_ready_future(std::wstring());
+    }
+
+    void execute_javascript(const std::wstring& javascript) override
+    {
+        if (client_ != nullptr) {
+            client_->execute_javascript(javascript);
+        }
     }
 
     std::wstring print() const override { return name_ + L"[" + url_ + L"]"; }
@@ -732,13 +808,15 @@ class renderer_producer : public core::frame_producer
     }
 };
 
-spl::shared_ptr<core::frame_producer> create_producer(const spl::shared_ptr<core::frame_factory>& frame_factory,
-                                                      const core::video_format_desc&              format_desc,
-                                                      std::wstring                                url,
-                                                      std::wstring                                name)
+spl::shared_ptr<producer> create_producer(const spl::shared_ptr<core::frame_factory>& frame_factory,
+                                          const core::video_format_desc&              format_desc,
+                                          std::wstring                                url,
+                                          std::wstring                                name,
+                                          message_handler                             on_message,
+                                          const bool                                  access_to_public_internet)
 {
     return spl::make_shared<renderer_producer>(
-        frame_factory, format_desc, std::move(url), std::move(name));
+        frame_factory, format_desc, std::move(url), std::move(name), std::move(on_message), access_to_public_internet);
 }
 
 } // namespace caspar::web

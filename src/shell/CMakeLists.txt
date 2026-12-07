@@ -31,6 +31,9 @@ endif ()
 
 
 add_executable(casparcg ${SOURCES} ${HEADERS})
+if (ENABLE_OGRAF)
+    target_compile_definitions(casparcg PRIVATE CASPARCG_ENABLE_OGRAF)
+endif ()
 set_target_properties(casparcg PROPERTIES
         OUTPUT_NAME "${CASPARCG_BINARY_NAME}"
     )

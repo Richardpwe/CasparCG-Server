@@ -2,6 +2,7 @@ add_executable(ograf_manifest_tests
 	test_main.cpp
 	stage_transaction_test.cpp
 	legacy_cg_proxy_test.cpp
+	request_policy_test.cpp
 )
 
 set_target_properties(ograf_manifest_tests PROPERTIES
@@ -19,7 +20,7 @@ target_include_directories(ograf_manifest_tests PRIVATE
 target_include_directories(ograf_manifest_tests SYSTEM PRIVATE
 	${BOOST_INCLUDE_PATH}
 )
-target_link_libraries(ograf_manifest_tests PRIVATE core TBB::tbb GLEW::glew)
+target_link_libraries(ograf_manifest_tests PRIVATE web_policy core TBB::tbb GLEW::glew)
 if (NOT MSVC)
 	target_link_libraries(ograf_manifest_tests PRIVATE ${Boost_LIBRARIES})
 endif ()

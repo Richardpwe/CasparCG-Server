@@ -70,6 +70,11 @@ void setup_global_locale()
 
     // sscanf is used in for example FFmpeg where we want decimals to be parsed as .
     std::setlocale(LC_ALL, "C");
+#if defined(__linux__) && defined(CASPARCG_ENABLE_OGRAF)
+    // CEF converts file URLs to native paths using the character locale.
+    // Keep decimal parsing independent of the process environment.
+    std::setlocale(LC_CTYPE, "C.UTF-8");
+#endif
 }
 
 void print_info()

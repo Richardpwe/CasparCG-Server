@@ -33,15 +33,17 @@ namespace caspar::web {
 
 inline const std::string REMOVE_MESSAGE_NAME = "CasparCGRemove";
 inline const std::string LOG_MESSAGE_NAME    = "CasparCGLog";
+inline const std::string WEB_MESSAGE_NAME    = "CasparCGWebMessage";
 
 bool intercept_command_line(int argc, char** argv);
 void init(const core::module_dependencies& dependencies);
 void uninit();
-bool initialized();
 
 void              invoke(const std::function<void()>& func);
 std::future<void> begin_invoke(const std::function<void()>& func);
 
 std::pair<bool, bool> is_gpu_shared_texture_enabled();
+bool                  initialized();
+std::string           browser_engine_version();
 
 } // namespace caspar::web
