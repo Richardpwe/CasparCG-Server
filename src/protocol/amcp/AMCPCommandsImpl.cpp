@@ -776,6 +776,40 @@ std::wstring cg_add_command(command_context& ctx)
     }
 
     auto filename = ctx.parameters.at(1);
+    if (ctx.static_context->cg_registry->get_cg_producer_name(filename) == L"ograf") {
+        // OGraf is prepared off-stage. Legacy CG ADD retains its existing staging behavior.
+        const auto render_layer = ctx.layer_index(core::cg_proxy::DEFAULT_LAYER);
+        const auto stage = ctx.channel.raw_channel->stage();
+        const auto expected = stage->snapshot_layer(render_layer).get();
+        if (const auto* conflict = caspar::ograf::stage_load_conflict(expected)) {
+            CASPAR_LOG(warning) << L"[ograf] CG ADD target layer " << render_layer << L": " << u16(conflict);
+            return L"403 CG FAILED\r\n";
+        }
+        auto producer = expected.foreground;
+        const bool install = producer->name() != L"ograf";
+        if (install) {
+            producer = ctx.static_context->cg_registry->create_producer(
+                get_producer_dependencies(ctx.channel.raw_channel, ctx), filename);
+        }
+        if (producer == core::frame_producer::empty()) {
+            CASPAR_THROW_EXCEPTION(file_not_found() << msg_info(L"Could not find template " + filename));
+        }
+        const auto proxy = ctx.static_context->cg_registry->get_proxy(producer);
+        if (proxy == core::cg_proxy::empty()) {
+            CASPAR_THROW_EXCEPTION(file_not_found() << msg_info(L"Could not create OGraf proxy for " + filename));
+        }
+        const auto result = proxy->add_action_transactional(
+            layer, filename, bDoStart, label, cg_data_parameter(ctx, dataIndex, true, true), [&] {
+                if (install) {
+                    return stage->conditional_install(render_layer, producer, expected).get();
+                }
+                const auto current = stage->snapshot_layer(render_layer).get();
+                return current.foreground == expected.foreground && current.background == expected.background &&
+                       current.layer_revision == expected.layer_revision &&
+                       current.stage_revision == expected.stage_revision && current.format_epoch == expected.format_epoch;
+            });
+        return cg_reply(result);
+    }
     const auto data = cg_data_parameter(ctx, dataIndex, false, true);
     auto proxy =
         ctx.static_context->cg_registry->get_or_create_proxy(spl::make_shared_ptr(ctx.channel.raw_channel),

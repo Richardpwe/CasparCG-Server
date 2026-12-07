@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <style>
+        html, body, #ograf-root {
+            background: transparent;
+            border: 0;
+            height: 100%;
+            margin: 0;
+            overflow: hidden;
+            padding: 0;
+            width: 100%;
+        }
+
+        #ograf-root > div, #ograf-root > div > * {
+            display: block;
+            inset: 0;
+            position: absolute;
+        }
+    </style>
+</head>
+<body>
+<div id="ograf-root"></div>
+<script type="module">
+    const root = document.getElementById("ograf-root");
+    const instances = new Map();
+    const discarding = new Map();
+    const modules = new Map();
+    let nextElementName = 1;
+
+    class RendererTimeout extends Error {}
+    class GraphicException extends Error {}
+
+    function send(message) {
+        if (!window.casparNative || typeof window.casparNative.postMessage !== "function") {
+            throw new Error("CasparCG native bridge is unavailable");
+        }
+        window.casparNative.postMessage(JSON.stringify(message));
+    }
+
+    function responseValue(value) {
+        if (value === undefined) {
+            return { statusCode: 200 };
+        }
+        if (value === null || typeof value !== "object" || Array.isArray(value)) {
+            throw new TypeError("OGraf method must resolve to undefined or a ReturnPayload object");
+        }
+        if (!Number.isInteger(value.statusCode) || value.statusCode < 100 || value.statusCode > 599) {
+            throw new TypeError("OGraf ReturnPayload.statusCode must be a valid HTTP status code");
+        }
+        if (value.currentStep != null && !Number.isSafeInteger(value.currentStep)) {
+            throw new TypeError("OGraf ReturnPayload.currentStep must be an integer or null");
+        }
+        return value;
+    }
+
+    function invokeGraphic(instance, operation, params = {}) {
+        const action = runGraphic(instance, operation, params);
+        instance.runningActions.add(action);
+        const finish = () => instance.runningActions.delete(action);
+        action.then(finish, finish);
+        return action;
+    }
+
+    async function runGraphic(instance, operation, params) {
+        try {
+            const method = instance.element?.[operation];
+            if (typeof method !== "function") {
+                throw new TypeError(`Graphic does not implement ${operation}()`);
+            }
+            return responseValue(await method.call(instance.element, params));
+        } catch (error) {
+            throw new GraphicException(error instanceof Error ? error.message : String(error), {cause: error});
+        }
+    }
+
+    async function elementNameFor(moduleUrl) {
+        const cached = modules.get(moduleUrl);
+        if (cached) {
+            return cached;
+        }
+
+        const loading = Promise.resolve().then(async () => {
+            const imported = await import(moduleUrl);
+            if (typeof imported.default !== "function") {
+                const names = Object.keys(imported);
+                throw new TypeError(
+                    names.length
+                        ? `OGraf module must use a class as default export; found: ${names.join(", ")}`
+                        : "OGraf module must use a class as default export"
+                );
+            }
+
+            const registeredName = customElements.getName(imported.default);
+            if (registeredName !== null) {
+                return registeredName;
+            }
+
+            const elementName = `caspar-ograf-${nextElementName++}`;
+            customElements.define(elementName, imported.default);
+            return elementName;
+        });
+        modules.set(moduleUrl, loading);
+        try {
+            return await loading;
+        } catch (error) {
+            if (modules.get(moduleUrl) === loading) {
+                modules.delete(moduleUrl);
+            }
+            throw error;
+        }
+    }
+
+    function instanceFor(graphicInstanceId) {
+        const instance = instances.get(graphicInstanceId);
+        if (!instance || instance.cancelled) {
+            throw new Error(`Unknown GraphicInstance ${graphicInstanceId}`);
+        }
+        return instance;
+    }
+
+    function forgetInstance(graphicInstanceId, instance) {
+        invalidatePresentation(instance);
+        instance.cancelled = true;
+        if (instances.get(graphicInstanceId) === instance) {
+            instances.delete(graphicInstanceId);
+        }
+        instance.container?.remove();
+    }
+
+    function setVisible(instance, visible) {
+        visible = visible && !instance.withdrawn && !instance.coveredBy && instance.phase === "committed";
+        instance.container.style.visibility = visible ? "visible" : "hidden";
+        instance.container.style.opacity = visible ? "" : "0";
+        instance.container.style.pointerEvents = visible ? "" : "none";
+    }
+
+    function coverPrevious(instance, cover) {
+        const previous = instances.get(instance.previousGraphicInstanceId);
+        if (!previous || (previous.coveredBy && previous.coveredBy !== instance.id)) return;
+        if (cover) previous.coveredBy = instance.id;
+        else if (previous.coveredBy === instance.id) previous.coveredBy = null;
+        setVisible(previous, previous.presented || previous.pendingPlays.size > 0);
+    }
+
+    function refreshPresentation(instance) {
+        const visible = instance.presented || instance.pendingPlays.size > 0;
+        coverPrevious(instance, instance.activated || visible);
+        setVisible(instance, visible);
+    }
+
+    function invalidatePresentation(instance) {
+        // Outstanding graphic calls still return to their own callers.
+        // Their completions no longer own this container.
+        instance.presentationGeneration++;
+        instance.pendingPlays.clear();
+        instance.presented = false;
+        if (!instance.activated) coverPrevious(instance, false);
+    }
+
+    function disposeOnce(instance, params = {}, ready = instance.loaded) {
+        if (!instance.disposePromise) {
+            instance.disposePromise = Promise.resolve(ready).catch(() => {})
+                .then(() => invokeGraphic(instance, "dispose", params)).then(result => {
+                if (result.statusCode < 200 || result.statusCode >= 300) instance.disposePromise = null;
+                return result;
+            }, error => {
+                instance.disposePromise = null;
+                throw error;
+            });
+        }
+        return instance.disposePromise;
+    }
+
+    async function load(request, pending = false) {
+        if (instances.has(request.graphicInstanceId)) {
+            throw new Error(`GraphicInstance ${request.graphicInstanceId} already exists`);
+        }
+
+        const instance = {
+            id: request.graphicInstanceId,
+            container: null,
+            element: null,
+            moduleLoad: null,
+            loaded: null,
+            disposePromise: null,
+            cancelled: false,
+            withdrawn: false,
+            runningActions: new Set(),
+            activated: false,
+            presented: false,
+            coveredBy: null,
+            pendingPlays: new Set(),
+            presentationGeneration: 0,
+            nextSequence: 0,
+            appliedSequence: -1,
+            phase: pending ? "pending" : "committed"
+        };
+        instances.set(request.graphicInstanceId, instance);
+
+        try {
+            instance.moduleLoad = elementNameFor(request.moduleUrl);
+            const elementName = await instance.moduleLoad;
+            if (instance.cancelled || instances.get(request.graphicInstanceId) !== instance) {
+                throw new Error(`GraphicInstance ${request.graphicInstanceId} was discarded`);
+            }
+
+            const element = document.createElement(elementName);
+            instance.element = element;
+            element.dataset.graphicInstanceId = request.graphicInstanceId;
+            const container = document.createElement("div");
+            instance.container = container;
+            setVisible(instance, false);
+            if (Number.isInteger(request.cgLayer)) {
+                container.style.zIndex = String(request.cgLayer);
+            }
+            container.appendChild(element);
+            root.appendChild(container);
+            instance.loaded = Promise.resolve().then(() => invokeGraphic(instance, "load", request.params));
+
+            const result = await instance.loaded;
+            if (instance.cancelled || instances.get(request.graphicInstanceId) !== instance) {
+                throw new Error(`GraphicInstance ${request.graphicInstanceId} was discarded`);
+            }
+            return result;
+        } catch (error) {
+            void discard(request);
+            throw error;
+        }
+    }
+
+    function commit(request) {
+        const instance = instanceFor(request.graphicInstanceId);
+        if (instance.phase === "committed") {
+            return {statusCode: 200, result: {state: "committed"}};
+        }
+        if (instance.phase !== "pending" || !instance.element || !instance.loaded) {
+            throw new Error(`GraphicInstance ${request.graphicInstanceId} is not prepared`);
+        }
+        const previous = instances.get(request.previousGraphicInstanceId);
+        if (previous && !previous.withdrawn && previous.phase !== "committed") {
+            throw new Error(`GraphicInstance ${request.previousGraphicInstanceId} is not active`);
+        }
+        instance.previousGraphicInstanceId = request.previousGraphicInstanceId || null;
+        instance.phase = "committed";
+        return {statusCode: 200, result: {state: "committed"}};
+    }
+
+    function rollback(request) {
+        const instance = instanceFor(request.graphicInstanceId);
+        if (instance.phase !== "committed" ||
+            instance.previousGraphicInstanceId !== (request.previousGraphicInstanceId || null)) {
+            throw new Error(`GraphicInstance ${request.graphicInstanceId} is not the committed transaction`);
+        }
+        invalidatePresentation(instance);
+        setVisible(instance, false);
+        coverPrevious(instance, false);
+        instance.phase = "pending";
+        instance.activated = false;
+        instance.previousGraphicInstanceId = null;
+        return {statusCode: 200, result: {state: "pending"}};
+    }
+
+    function status(request) {
+        const instance = instances.get(request.graphicInstanceId);
+        return {statusCode: 200, result: {
+            state: discarding.has(request.graphicInstanceId) ? "discarding" : (instance?.phase ?? "absent"),
+            activated: instance?.activated === true
+        }};
+    }
+
+    function present(request) {
+        const instance = instanceFor(request.graphicInstanceId);
+        if (instance.phase !== "committed") {
+            throw new Error(`GraphicInstance ${request.graphicInstanceId} is not committed`);
+        }
+        instance.activated = true;
+        if (request.show === true) instance.presented = true;
+        refreshPresentation(instance);
+        return {statusCode: 200};
+    }
+
+    async function invoke(request) {
+        const instance = instanceFor(request.graphicInstanceId);
+        await instance.loaded;
+        if (instance.withdrawn || instance.cancelled || instances.get(request.graphicInstanceId) !== instance) {
+            throw new Error(`GraphicInstance ${request.graphicInstanceId} was discarded`);
+        }
+        if (request.operation === "playAction" || request.operation === "stopAction") {
+            return presentationAction(request, instance);
+        }
+        return invokeGraphic(instance, request.operation, request.params || {});
+    }
+
+    async function presentationAction(request, instance) {
+        if (instance.phase !== "committed") throw new Error("Play and Stop require a committed graphic");
+        const play = request.operation === "playAction";
+        const generation = instance.presentationGeneration;
+        // IPC from separate callers can arrive in either order. The graphic and
+        // the native cached step must follow the order of entry into the graphic.
+        const sequence = ++instance.nextSequence;
+        const deadline = request.actionDeadline ?? Infinity;
+        const timeout = () => new RendererTimeout(`${request.operation} timed out`);
+        if (Date.now() >= deadline) throw timeout();
+        let timer;
+        try {
+            const action = invokeGraphic(instance, request.operation, request.params || {});
+            // Graphics can finish their intro before resolving Play. Each live Play
+            // can keep the intro visible while the graphic handles later commands.
+            if (play && sequence > instance.appliedSequence && Date.now() < deadline) {
+                instance.pendingPlays.add(sequence);
+                refreshPresentation(instance);
+            }
+            const result = await (Number.isFinite(deadline)
+                ? Promise.race([action, new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(timeout()), Math.max(0, deadline - Date.now()));
+                })])
+                : action);
+            if (Date.now() >= deadline) throw timeout();
+            if (generation === instance.presentationGeneration && sequence > instance.appliedSequence &&
+                result.statusCode >= 200 && result.statusCode < 300) {
+                instance.appliedSequence = sequence;
+                instance.presented = play;
+                if (play) instance.activated = true;
+                else {
+                    for (const pending of instance.pendingPlays) {
+                        if (pending < sequence) instance.pendingPlays.delete(pending);
+                    }
+                }
+            }
+            return {
+                statusCode: result.statusCode, statusMessage: result.statusMessage,
+                result: result.result, currentStep: result.currentStep,
+                presentationSequence: sequence
+            };
+        } finally {
+            clearTimeout(timer);
+            if (generation === instance.presentationGeneration) {
+                instance.pendingPlays.delete(sequence);
+                refreshPresentation(instance);
+            }
+        }
+    }
+
+    function withdraw(request) {
+        const instance = instances.get(request.graphicInstanceId);
+        if (instance && !instance.withdrawn) {
+            instance.withdrawn = true;
+            invalidatePresentation(instance);
+            if (instance.container) setVisible(instance, false);
+        }
+        return {statusCode: 200};
+    }
+
+    async function dispose(request) {
+        const instance = instances.get(request.graphicInstanceId);
+        if (!instance) return {statusCode: 200};
+        if (request.params?.force) withdraw(request);
+        const result = await disposeOnce(instance);
+        if (result.statusCode >= 200 && result.statusCode < 300 &&
+            instances.get(instance.id) === instance && !discarding.has(instance.id)) {
+            forgetInstance(instance.id, instance);
+            send({type: "disposed", graphicInstanceId: instance.id, disposeToken: request.params?.disposeToken});
+        }
+        return result;
+    }
+
+    function releaseWhenIdle(instance, after) {
+        const id = instance.id;
+        const cleanup = Promise.resolve(after).catch(() => {})
+            .then(() => Promise.allSettled(instance.runningActions)).then(() => {
+            discarding.delete(id);
+            return {statusCode: 200};
+        });
+        discarding.set(id, cleanup);
+        return cleanup;
+    }
+
+    function discard(request) {
+        const id = request.graphicInstanceId;
+        const pending = discarding.get(id);
+        if (pending) return pending;
+        const instance = instances.get(id);
+        if (!instance) return {statusCode: 200};
+        forgetInstance(id, instance);
+        const released = instance.element && instance.loaded ? disposeOnce(instance) : instance.moduleLoad;
+        return releaseWhenIdle(instance, released);
+    }
+
+    function retire(request) {
+        const id = request.graphicInstanceId;
+        const instance = instances.get(id);
+        if (!instance || discarding.has(id)) return {statusCode: 200};
+        withdraw(request);
+
+        // Acknowledge before entering graphic code. Keep the hidden element
+        // connected for Dispose until it finishes or reaches its renderer deadline.
+        const ready = new Promise(resolve => setTimeout(resolve, 0)).then(() => instance.loaded);
+        const disposed = disposeOnce(instance, {}, ready);
+        let timer;
+        const deadline = new Promise(resolve => { timer = setTimeout(resolve, request.params.disposeTimeoutMs); });
+        const detached = Promise.race([disposed, deadline]).catch(() => {}).then(() => {
+            clearTimeout(timer);
+            forgetInstance(id, instance);
+            // A renderer deadline does not end the graphic's actual callback.
+            return disposed;
+        });
+        releaseWhenIdle(instance, detached);
+        return {statusCode: 200};
+    }
+
+    async function dispatch(request) {
+        switch (request.operation) {
+            case "load":
+                return load(request);
+            case "prepare":
+                return load(request, true);
+            case "commit":
+                return commit(request);
+            case "rollback":
+                return rollback(request);
+            case "status":
+                return status(request);
+            case "present":
+                return present(request);
+            case "withdraw":
+                return withdraw(request);
+            case "playAction":
+            case "updateAction":
+            case "stopAction":
+            case "customAction":
+                return invoke(request);
+            case "dispose":
+                return dispose(request);
+            case "discard":
+                return discard(request);
+            case "retire":
+                return retire(request);
+            default:
+                throw new Error(`Unsupported OGraf operation ${request.operation}`);
+        }
+    }
+
+    window.__casparOgraphDispatch = function (request) {
+        Promise.resolve()
+            .then(() => dispatch(request))
+            .then(
+                value => send({ requestId: request.requestId, ok: true, value }),
+                error => send({
+                    requestId: request.requestId,
+                    ok: false,
+                    error: {
+                        kind: error instanceof RendererTimeout ? "renderer-timeout"
+                            : error instanceof GraphicException ? "graphic-exception" : undefined,
+                        message: error instanceof Error ? error.message : String(error),
+                        stack: error instanceof Error ? error.stack : undefined
+                    }
+                })
+            );
+    };
+
+    send({ type: "ready" });
+</script>
+</body>
+</html>

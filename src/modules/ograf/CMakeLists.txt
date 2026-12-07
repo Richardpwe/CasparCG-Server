@@ -60,6 +60,21 @@ set(MANIFEST_SOURCES
 	${SCHEMA_HEADERS}
 )
 
+set(SOURCES
+	host/ograf_host.html
+
+	ograf_host.h
+	ograf.cpp
+	ograf.h
+	producer/ograf_cg_proxy.cpp
+	producer/ograf_cg_proxy.h
+	runtime/ograf_producer.cpp
+	runtime/ograf_producer.h
+	service/stage_load.h
+)
+
+bin2c("host/ograf_host.html" "ograf_host.h" "caspar::ograf::host" "document")
+
 casparcg_add_library(ograf_manifest
 	SOURCES ${MANIFEST_SOURCES}
 )
@@ -69,6 +84,42 @@ target_include_directories(ograf_manifest PRIVATE
 	${ograf_jsoncons_SOURCE_DIR}/include
 )
 target_compile_definitions(ograf_manifest PRIVATE BOOST_JSON_NO_LIB)
+
+casparcg_add_library(ograf_bridge
+	SOURCES
+		runtime/action_parameters.cpp
+		runtime/action_parameters.h
+		runtime/action_dispatcher.cpp
+		runtime/action_dispatcher.h
+		runtime/graphic_runtime.cpp
+		runtime/graphic_runtime.h
+)
+target_include_directories(ograf_bridge PRIVATE
+	${CMAKE_SOURCE_DIR}
+)
+target_compile_definitions(ograf_bridge PRIVATE BOOST_JSON_NO_LIB)
+target_link_libraries(ograf_bridge PRIVATE ograf_manifest common)
+
+casparcg_add_module_project(ograf
+	SOURCES ${SOURCES}
+	INIT_FUNCTION "ograf::init"
+	UNINIT_FUNCTION "ograf::uninit"
+)
+target_include_directories(ograf PRIVATE
+	${CMAKE_CURRENT_BINARY_DIR}
+	..
+)
+target_link_libraries(ograf PRIVATE ograf_bridge ograf_manifest web)
+
+set_target_properties(ograf PROPERTIES FOLDER modules)
+set_target_properties(ograf_manifest PROPERTIES FOLDER modules)
+set_target_properties(ograf_bridge PROPERTIES FOLDER modules)
+source_group(sources\\manifest manifest/*)
+source_group(sources\\producer producer/*)
+source_group(sources\\runtime runtime/*)
+source_group(sources\\service service/*)
+source_group(sources\\spec ${SCHEMA_HEADERS})
+source_group(sources ./*)
 
 if (UNIX)
     if (CASPARCG_BINARY_NAME STREQUAL "casparcg")
