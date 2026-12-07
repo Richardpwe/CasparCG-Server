@@ -8,6 +8,7 @@ add_executable(ograf_manifest_tests
 	stage_transaction_test.cpp
 	legacy_cg_proxy_test.cpp
 	request_policy_test.cpp
+	router_test.cpp
 )
 
 if (WIN32)
@@ -22,6 +23,7 @@ set_target_properties(ograf_manifest_tests PROPERTIES
 target_compile_definitions(ograf_manifest_tests PRIVATE
 	BOOST_JSON_NO_LIB
 	OGRAF_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+	OGRAF_OPENAPI_SNAPSHOT="${CMAKE_CURRENT_SOURCE_DIR}/../spec/v1/open-api/server-api.yaml"
 )
 target_include_directories(ograf_manifest_tests PRIVATE
 	${CMAKE_SOURCE_DIR}
@@ -29,7 +31,7 @@ target_include_directories(ograf_manifest_tests PRIVATE
 target_include_directories(ograf_manifest_tests SYSTEM PRIVATE
 	${BOOST_INCLUDE_PATH}
 )
-target_link_libraries(ograf_manifest_tests PRIVATE ograf_bridge ograf_manifest web_policy core TBB::tbb GLEW::glew)
+target_link_libraries(ograf_manifest_tests PRIVATE ograf_api ograf_bridge ograf_manifest web_policy core TBB::tbb GLEW::glew)
 if (NOT MSVC)
 	target_link_libraries(ograf_manifest_tests PRIVATE ${Boost_LIBRARIES})
 endif ()
