@@ -11,11 +11,16 @@
 
 #pragma once
 
+#include "package_contents.h"
+
 #include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
 
 #include <cstdint>
+#include <ctime>
+#include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <string_view>
 #include <memory>
 #include <stdexcept>
@@ -48,11 +53,25 @@ struct custom_action
     std::shared_ptr<const compiled_payload_schema> parameter_schema;
 };
 
+struct manifest_lifetime
+{
+    std::mutex mutex;
+    std::atomic<bool> deleted{false};
+    std::atomic<unsigned> pending_loads{0};
+    std::atomic<unsigned> live_instances{0};
+    std::atomic<unsigned> host_uses{0};
+};
+
 struct manifest
 {
+    std::shared_ptr<manifest_lifetime> lifetime = std::make_shared<manifest_lifetime>();
     std::filesystem::path       manifest_path;
     std::filesystem::path       main_path;
     std::string                 id;
+    std::string                 revision;
+    std::shared_ptr<const package_file_index> package_files;
+    std::filesystem::file_time_type manifest_write_time{};
+    std::time_t catalog_modified{};
     std::string                 version;
     std::string                 name;
     std::string                 description;

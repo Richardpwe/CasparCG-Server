@@ -13,6 +13,7 @@
 
 #include <modules/ograf/manifest/registry.h>
 #include <modules/ograf/runtime/action_parameters.h>
+#include <modules/ograf/service/graphics_service.h>
 
 #include <common/log.h>
 #include <common/utf.h>
@@ -37,9 +38,11 @@ core::cg_command_result command_result(const action_result& result)
 } // namespace
 
 ograf_cg_proxy::ograf_cg_proxy(const spl::shared_ptr<core::frame_producer>& producer,
-                               manifest_registry&                           registry)
+                               manifest_registry&                           registry,
+                               graphics_service&                            service)
     : producer_(spl::dynamic_pointer_cast<ograf_producer>(producer))
     , registry_(registry)
+    , service_(service)
 {
 }
 
@@ -95,7 +98,7 @@ core::cg_command_result ograf_cg_proxy::add_action_transactional(const int      
     }
 
     auto initial_data = parse_data_parameter(u8(data));
-    return command_result(producer_->load(std::move(graphic), std::move(initial_data), layer, play_on_load,
+    return command_result(producer_->load(registry_, std::move(graphic), std::move(initial_data), layer, play_on_load,
                                           std::move(accept)));
 }
 
@@ -128,7 +131,17 @@ ograf_cg_proxy::invoke_action(const int layer, const std::wstring& label, const 
 
 core::cg_command_result ograf_cg_proxy::remove_action(const int layer)
 {
-    return command_result(producer_->dispose(instance_id(layer)));
+    try {
+        auto result = producer_->dispose(instance_id(layer));
+        service_.cleanup_deleted_manifests();
+        return command_result(result);
+    } catch (...) {
+        try {
+            service_.cleanup_deleted_manifests();
+        } catch (...) {
+        }
+        throw;
+    }
 }
 
 std::string ograf_cg_proxy::instance_id(const int layer) const

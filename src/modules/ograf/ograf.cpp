@@ -14,6 +14,8 @@
 #include "manifest/registry.h"
 #include "producer/ograf_cg_proxy.h"
 #include "runtime/ograf_producer.h"
+#include "service/graphics_service.h"
+
 
 #include <common/env.h>
 #include <common/utf.h>
@@ -26,14 +28,20 @@ namespace caspar::ograf {
 
 namespace {
 
-std::unique_ptr<manifest_registry> registry_;
+std::unique_ptr<manifest_registry>            registry_;
+std::unique_ptr<graphics_service>             graphics_;
 
 } // namespace
 
 void init(const core::module_dependencies& dependencies)
 {
-    registry_ = std::make_unique<manifest_registry>(std::filesystem::path(env::template_folder()));
+    registry_ = std::make_unique<manifest_registry>(std::filesystem::path(env::template_folder()),
+                                                   package_cache_root(env::data_folder()));
+    for (const auto& error : registry_->cleanup_orphaned_tombstones()) {
+        CASPAR_LOG(warning) << L"[ograf] " << u16(error.message) << L" " << error.path.wstring();
+    }
     registry_->refresh();
+    graphics_ = std::make_unique<graphics_service>(dependencies.channels, *registry_);
     dependencies.register_shutdown_callback(begin_ograf_producer_shutdown);
 
     for (const auto& error : registry_->errors()) {
@@ -44,7 +52,7 @@ void init(const core::module_dependencies& dependencies)
         L"ograf",
         {L".ograf.json"},
         [](const spl::shared_ptr<core::frame_producer>& producer) {
-            return spl::make_shared<ograf_cg_proxy>(producer, registry());
+            return spl::make_shared<ograf_cg_proxy>(producer, registry(), graphics());
         },
         [](const core::frame_producer_dependencies& dependencies, const std::wstring&) {
             return create_ograf_producer(dependencies.frame_factory, dependencies.format_desc);
@@ -55,10 +63,12 @@ void init(const core::module_dependencies& dependencies)
 
 void uninit()
 {
+    graphics_.reset();
     drain_ograf_producers();
     registry_.reset();
 }
 
 manifest_registry& registry() { return *registry_; }
+graphics_service&  graphics() { return *graphics_; }
 
 } // namespace caspar::ograf

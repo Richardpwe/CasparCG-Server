@@ -36,6 +36,7 @@ class producer;
 namespace caspar::ograf {
 
 class action_dispatcher;
+class manifest_registry;
 
 class ograf_producer final : public core::frame_producer
 {
@@ -44,7 +45,8 @@ class ograf_producer final : public core::frame_producer
                    const core::video_format_desc&              format_desc);
     ~ograf_producer() override;
 
-    action_result load(std::shared_ptr<const manifest> graphic,
+    action_result load(manifest_registry&              registry,
+                       std::shared_ptr<const manifest> graphic,
                        boost::json::value              data,
                        std::optional<int>              cg_layer,
                        bool                            play_on_load,
@@ -53,9 +55,16 @@ class ograf_producer final : public core::frame_producer
     action_result update(const std::string& graphic_instance_id, boost::json::object params);
     action_result stop(const std::string& graphic_instance_id, boost::json::object params);
     action_result invoke_custom(const std::string& graphic_instance_id, boost::json::object params);
-    action_result dispose(const std::string& graphic_instance_id);
+    void          withdraw(const std::string& graphic_instance_id,
+                           std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
+    std::vector<std::string> presentation_ids(const std::shared_ptr<const manifest>& generation) const;
+    action_result dispose(const std::string& graphic_instance_id,
+                          bool force = false,
+                          const std::function<void()>& before_dispose = {});
 
+    std::optional<graphic_instance> find(const std::string& graphic_instance_id) const;
     std::optional<graphic_instance> find_by_cg_layer(int cg_layer) const;
+    std::vector<graphic_instance>   instances() const;
 
     core::draw_frame receive_impl(core::video_field field, int nb_samples) override;
     core::draw_frame first_frame(core::video_field field) override;
@@ -90,6 +99,8 @@ class ograf_producer final : public core::frame_producer
 spl::shared_ptr<ograf_producer> create_ograf_producer(
     const spl::shared_ptr<core::frame_factory>& frame_factory,
     const core::video_format_desc&              format_desc);
+
+std::vector<std::shared_ptr<ograf_producer>> live_ograf_producers();
 
 void begin_ograf_producer_shutdown() noexcept;
 bool ograf_producer_shutting_down() noexcept;

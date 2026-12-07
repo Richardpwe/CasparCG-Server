@@ -177,6 +177,12 @@ graphic_runtime::graphic_runtime(request_handler                 request,
 {
 }
 
+graphic_runtime::~graphic_runtime()
+{
+    for (const auto& entry : instances_) --entry.second.graphic->lifetime->live_instances;
+    for (const auto& entry : uncertain_commits_) --entry.lifetime->pending_loads;
+}
+
 action_result graphic_runtime::load(std::shared_ptr<const manifest> graphic,
                                     std::string                     module_url,
                                     boost::json::value              data,
@@ -189,6 +195,18 @@ action_result graphic_runtime::load(std::shared_ptr<const manifest> graphic,
     if (!graphic) {
         throw action_error(404, "OGraf manifest was not found");
     }
+    const auto lifetime = graphic->lifetime;
+    {
+        std::lock_guard lock(lifetime->mutex);
+        if (lifetime->deleted) throw action_error(409, "OGraf graphic was deleted");
+        ++lifetime->pending_loads;
+    }
+    struct pending_load
+    {
+        manifest_lifetime& lifetime;
+        ~pending_load() { --lifetime.pending_loads; }
+    } loading{*lifetime};
+
     validate_data(*graphic, data);
     reconcile_uncertain_commits();
 
@@ -210,7 +228,7 @@ action_result graphic_runtime::load(std::shared_ptr<const manifest> graphic,
     layer_reservation reservation(mutex_, loading_layers_, cg_layer);
 
     const auto graphic_instance_id = boost::uuids::to_string(boost::uuids::random_generator()());
-    const auto remember_unresolved = [&] { remember_uncertain(graphic_instance_id, previous_instance, resources); };
+    const auto remember_unresolved = [&] { remember_uncertain(graphic_instance_id, previous_instance, lifetime, resources); };
     boost::json::object params{
         {"data", data},
         {"renderType", "realtime"},
@@ -241,6 +259,11 @@ action_result graphic_runtime::load(std::shared_ptr<const manifest> graphic,
             remember_unresolved();
         }
         return result;
+    }
+
+    if (lifetime->deleted) {
+        if (!discard(graphic_instance_id)) remember_unresolved();
+        throw action_error(409, "OGraf graphic was deleted during load");
     }
 
     boost::json::object commit_request{
@@ -279,7 +302,9 @@ action_result graphic_runtime::load(std::shared_ptr<const manifest> graphic,
         }
     }
 
+    std::unique_lock lifetime_lock(lifetime->mutex);
     const auto rollback_candidate = [&] {
+        if (lifetime_lock.owns_lock()) lifetime_lock.unlock();
         // This is a conditional host rollback of this candidate only. Never roll back the Stage:
         // its current occupant may be a newer Load, Clear, Swap, or format change.
         try {
@@ -296,16 +321,20 @@ action_result graphic_runtime::load(std::shared_ptr<const manifest> graphic,
         }
     };
     try {
-        if (accept && !accept()) {
+        if (lifetime->deleted || (accept && !accept())) {
             throw action_error(409, "OGraf render target changed during load");
         }
         if (play_on_load) {
             {
-                // First Play can make the candidate visible before it enters the inventory.
+                // Force-Delete marks this lifetime under the same lock. A candidate may
+                // become visible on first Play before it appears in the public inventory.
                 std::lock_guard lock(mutex_);
                 pending_presentations_.emplace(graphic_instance_id, pending_presentation{graphic, resources});
             }
+            lifetime_lock.unlock();
             result = request_action(graphic_instance_id, "playAction", {{"delta", 1}}, action_timeout_);
+            lifetime_lock.lock();
+            if (lifetime->deleted) throw action_error(409, "OGraf graphic was deleted during load");
         } else if (previous_instance) {
             activate(graphic_instance_id);
         }
@@ -333,7 +362,9 @@ action_result graphic_runtime::load(std::shared_ptr<const manifest> graphic,
         // A Dispose admitted before the layer reservation can finish during the replacement.
         if (previous_instance && !erase_locked(*previous_instance)) previous_instance.reset();
         pending_presentations_.erase(graphic_instance_id);
+        ++lifetime->live_instances;
     }
+    lifetime_lock.unlock();
 
     if (previous_instance) retire_replaced(*previous_instance);
     return result;
@@ -490,10 +521,10 @@ std::vector<std::string> graphic_runtime::presentation_ids(const std::shared_ptr
     std::lock_guard lock(mutex_);
     std::vector<std::string> result;
     for (const auto& [id, instance] : instances_) {
-        if (instance.graphic == generation) result.push_back(id);
+        if (instance.graphic->lifetime == generation->lifetime) result.push_back(id);
     }
     for (const auto& [id, candidate] : pending_presentations_) {
-        if (candidate.graphic == generation) result.push_back(id);
+        if (candidate.graphic->lifetime == generation->lifetime) result.push_back(id);
     }
     return result;
 }
@@ -595,11 +626,13 @@ void graphic_runtime::retire_replaced(const std::string& graphic_instance_id) no
 
 void graphic_runtime::remember_uncertain(const std::string&                 graphic_instance_id,
                                          const std::optional<std::string>& previous_instance,
+                                         const std::shared_ptr<manifest_lifetime>& lifetime,
                                          const std::shared_ptr<const void>& resources)
 {
     std::lock_guard lock(mutex_);
     if (std::ranges::none_of(uncertain_commits_, [&](const auto& item) { return item.id == graphic_instance_id; })) {
-        uncertain_commits_.push_back({graphic_instance_id, previous_instance, resources});
+        uncertain_commits_.push_back({graphic_instance_id, previous_instance, lifetime, resources});
+        ++lifetime->pending_loads;
     }
 }
 
@@ -687,6 +720,7 @@ void graphic_runtime::reconcile_uncertain_commits()
             std::lock_guard lock(mutex_);
             std::erase_if(uncertain_commits_, [&](const auto& item) { return item.id == transaction.id; });
             pending_presentations_.erase(transaction.id);
+            --transaction.lifetime->pending_loads;
         }
     } catch (...) {
         std::lock_guard lock(mutex_);
@@ -699,7 +733,11 @@ void graphic_runtime::reconcile_uncertain_commits()
 
 bool graphic_runtime::erase_locked(const std::string& graphic_instance_id)
 {
-    return instances_.erase(graphic_instance_id) != 0;
+    const auto instance = instances_.find(graphic_instance_id);
+    if (instance == instances_.end()) return false;
+    --instance->second.graphic->lifetime->live_instances;
+    instances_.erase(instance);
+    return true;
 }
 
 void graphic_runtime::validate_data(const manifest& graphic, const boost::json::value& data) const

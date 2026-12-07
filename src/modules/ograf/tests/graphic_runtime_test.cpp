@@ -212,6 +212,78 @@ BOOST_AUTO_TEST_CASE(runtime_sends_a_deadline_for_live_play)
     BOOST_TEST(runtime.play(loaded.graphic_instance_id, {}).status_code == 200);
 }
 
+BOOST_AUTO_TEST_CASE(runtime_retirement_releases_inventory_before_host_resources)
+{
+    const auto original = test_manifest();
+    const auto replacement = test_manifest();
+    auto snapshot = std::make_shared<int>(0);
+    const std::weak_ptr<int> observed_snapshot = snapshot;
+    std::shared_ptr<const void> host_snapshot;
+    caspar::ograf::graphic_runtime runtime(
+        [&](boost::json::object request, std::chrono::milliseconds) {
+            if (request.at("operation") == "retire") {
+                BOOST_TEST(original->lifetime->live_instances == 0u);
+                BOOST_TEST(replacement->lifetime->live_instances == 1u);
+                BOOST_TEST(!observed_snapshot.expired());
+            }
+            return successful_response(request);
+        },
+        5s, 2s,
+        [&](const auto&, const auto& graphic, const auto& resource) {
+            if (graphic == original) host_snapshot = resource;
+        });
+    const auto old_id = runtime.load(original, "file:///old.mjs", {{"name", "Old"}}, {}, 7, false, {}, snapshot)
+                            .graphic_instance_id;
+    snapshot.reset();
+    const auto next = runtime.load(replacement, "file:///next.mjs", {{"name", "Next"}}, {}, 7, false);
+    BOOST_TEST(!runtime.find(old_id).has_value());
+    BOOST_TEST(!observed_snapshot.expired());
+    BOOST_TEST(runtime.find(next.graphic_instance_id).has_value());
+    host_snapshot.reset();
+    BOOST_TEST(observed_snapshot.expired());
+    BOOST_TEST(original->lifetime->live_instances == 0u);
+    BOOST_TEST(replacement->lifetime->live_instances == 1u);
+}
+
+BOOST_AUTO_TEST_CASE(runtime_late_dispose_decrements_only_the_matching_generation_once)
+{
+    const auto original = test_manifest();
+    const auto replacement = test_manifest();
+    std::string token;
+    caspar::ograf::graphic_runtime runtime(
+        [&](boost::json::object request, std::chrono::milliseconds) -> boost::json::value {
+            if (request.at("operation") == "dispose") {
+                token = request.at("params").as_object().at("disposeToken").as_string().c_str();
+                throw caspar::ograf::bridge_timeout("Dispose reply missed the deadline");
+            }
+            return successful_response(request);
+        }, 30s, 5s);
+    const auto first = runtime.load(original, "file:///graphic/main.mjs", {{"name", "Old"}}, {}, 1, false);
+    runtime.load(replacement, "file:///graphic/main.mjs", {{"name", "New"}}, {}, 2, false);
+    BOOST_CHECK_THROW(runtime.dispose(first.graphic_instance_id), caspar::ograf::bridge_timeout);
+    BOOST_TEST(original->lifetime->live_instances.load() == 1u);
+    BOOST_TEST(runtime.confirm_disposed(first.graphic_instance_id, token));
+    BOOST_TEST(!runtime.confirm_disposed(first.graphic_instance_id, token));
+    BOOST_TEST(original->lifetime->live_instances.load() == 0u);
+    BOOST_TEST(replacement->lifetime->live_instances.load() == 1u);
+}
+
+BOOST_AUTO_TEST_CASE(runtime_tracks_live_instances_until_disposal_or_target_shutdown)
+{
+    const auto graphic = test_manifest();
+    {
+        caspar::ograf::graphic_runtime runtime(
+            [](boost::json::object request, std::chrono::milliseconds) { return successful_response(request); },
+            30s, 5s);
+        const auto first = runtime.load(graphic, "file:///graphic/main.mjs", {{"name", "Ada"}}, {}, {}, false);
+        runtime.load(graphic, "file:///graphic/main.mjs", {{"name", "Grace"}}, {}, {}, false);
+        BOOST_TEST(graphic->lifetime->live_instances.load() == 2U);
+        runtime.dispose(first.graphic_instance_id);
+        BOOST_TEST(graphic->lifetime->live_instances.load() == 1U);
+    }
+    BOOST_TEST(graphic->lifetime->live_instances.load() == 0U);
+}
+
 BOOST_AUTO_TEST_CASE(runtime_discards_failed_load)
 {
     std::vector<std::string> operations;
@@ -368,6 +440,9 @@ BOOST_AUTO_TEST_CASE(runtime_replaces_a_cg_layer_while_its_previous_instance_is_
             BOOST_CHECK_EQUAL_COLLECTIONS(new_operations.begin(), new_operations.end(), expected.begin(), expected.end());
             if (order != "play first") BOOST_CHECK(cleanup_started.wait_for(0s) != std::future_status::ready);
             BOOST_TEST(runtime.list().size() == (success ? 1u : 0u));
+            BOOST_TEST(original->lifetime->live_instances == (original == replacement && success ? 1u : 0u));
+            BOOST_TEST(replacement->lifetime->live_instances == (success ? 1u : 0u));
+            BOOST_TEST(replacement->lifetime->pending_loads == 0u);
             if (success) {
                 const auto current = runtime.find_by_cg_layer(7);
                 BOOST_REQUIRE(current && current->current_step);
@@ -375,6 +450,7 @@ BOOST_AUTO_TEST_CASE(runtime_replaces_a_cg_layer_while_its_previous_instance_is_
                 BOOST_TEST(*current->current_step == 0);
                 BOOST_TEST(runtime.stop(new_id, {}).status_code == 200);
                 BOOST_TEST(runtime.dispose(new_id).status_code == 200);
+                BOOST_TEST(replacement->lifetime->live_instances == 0u);
             } else {
                 BOOST_CHECK(!runtime.find_by_cg_layer(7));
                 BOOST_TEST(runtime.load(replacement, "file:///b.mjs", {{"name", "B"}}, {}, 7, false).status_code == 200);

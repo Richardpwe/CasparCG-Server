@@ -51,8 +51,10 @@ bin2c("spec/v1/json-schemas/gdd/playout-options.json" "ograf_schema_gdd_playout_
 set(MANIFEST_SOURCES
 	manifest/manifest.cpp
 	manifest/manifest.h
+	manifest/package_contents.h
 	manifest/registry.cpp
 	manifest/registry.h
+	manifest/tombstone_path.h
 	manifest/schema_validator.cpp
 	manifest/schema_validator.h
 
@@ -70,6 +72,8 @@ set(SOURCES
 	producer/ograf_cg_proxy.h
 	runtime/ograf_producer.cpp
 	runtime/ograf_producer.h
+	service/graphics_service.cpp
+	service/graphics_service.h
 	service/stage_load.h
 )
 

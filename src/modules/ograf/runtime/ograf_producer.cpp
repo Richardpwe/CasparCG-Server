@@ -17,6 +17,7 @@
 #include <web/web.h>
 
 #include "ograf_host.h"
+#include "../manifest/registry.h"
 
 #include <common/env.h>
 #include <common/log.h>
@@ -57,6 +58,10 @@ namespace caspar::ograf {
 namespace {
 
 using namespace std::chrono_literals;
+
+// A transition can keep an OGraf producer alive outside the Stage foreground.
+std::mutex live_producers_mutex;
+std::vector<std::weak_ptr<ograf_producer>> live_producers;
 
 class cleanup_queue
 {
@@ -130,8 +135,29 @@ bool                          cleanup_drained = false;
 
 struct host_packages
 {
+    struct lease
+    {
+        std::shared_ptr<manifest_lifetime> lifetime;
+        std::shared_ptr<const void> snapshot;
+
+        lease(const std::shared_ptr<const manifest>& graphic, std::shared_ptr<const void> files)
+            : lifetime(graphic->lifetime), snapshot(std::move(files))
+        {
+            ++lifetime->host_uses;
+        }
+
+        lease(const lease&) = delete;
+        lease& operator=(const lease&) = delete;
+
+        ~lease()
+        {
+            snapshot.reset();
+            --lifetime->host_uses;
+        }
+    };
+
     std::mutex mutex;
-    std::map<std::string, std::shared_ptr<const void>> entries;
+    std::map<std::string, lease> entries;
 };
 
 bool schedule_ograf_cleanup(std::function<void()>&& task, const std::chrono::milliseconds delay)
@@ -191,17 +217,6 @@ std::string file_url(const std::filesystem::path& path)
 #endif
 }
 
-constexpr std::uint64_t initial_content_hash = 14695981039346656037ULL;
-
-std::uint64_t hash_bytes(std::uint64_t hash, const std::string_view content)
-{
-    for (const auto character : content) {
-        hash ^= static_cast<unsigned char>(character);
-        hash *= 1099511628211ULL;
-    }
-    return hash;
-}
-
 std::string content_hash(const std::string_view content)
 {
     auto hash = hash_bytes(initial_content_hash, content);
@@ -213,20 +228,6 @@ std::string content_hash(const std::string_view content)
         hash >>= 4;
     }
     return result;
-}
-
-std::uint64_t file_hash(const std::filesystem::path& path)
-{
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw bridge_error("Could not read an OGraf package asset");
-    std::array<char, 64 * 1024> buffer;
-    auto hash = initial_content_hash;
-    do {
-        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        hash = hash_bytes(hash, {buffer.data(), static_cast<std::size_t>(input.gcount())});
-    } while (input);
-    if (!input.eof() || input.bad()) throw bridge_error("Could not finish reading an OGraf package asset");
-    return hash;
 }
 
 bool file_has_content(const std::filesystem::path& path, const std::string_view expected)
@@ -344,14 +345,14 @@ struct ograf_producer::package_cache
 
 struct ograf_producer::package_entry
 {
-    const std::map<std::filesystem::path, std::uint64_t> files;
+    const package_file_index files;
     const std::filesystem::path path;
     std::mutex mutex;
     std::weak_ptr<const package_snapshot> active;
     std::uint64_t generation = 0;
     bool materialized = false;
 
-    package_entry(std::map<std::filesystem::path, std::uint64_t> index, std::filesystem::path location)
+    package_entry(package_file_index index, std::filesystem::path location)
         : files(std::move(index)), path(std::move(location))
     {
     }
@@ -471,9 +472,9 @@ ograf_producer::ograf_producer(const spl::shared_ptr<core::frame_factory>& frame
         },
         action_timeout,
         dispose_timeout,
-        [host_files](const std::string& id, const auto&, const auto& resources) {
+        [host_files](const std::string& id, const auto& graphic, const auto& resources) {
             std::lock_guard lock(host_files->mutex);
-            host_files->entries.try_emplace(id, resources);
+            host_files->entries.try_emplace(id, graphic, resources);
         });
 
     const auto& host_path = embedded_host_path();
@@ -542,23 +543,12 @@ ograf_producer::snapshot_entry(const manifest& graphic)
     const auto native_source = extended_file_path(fs::canonical(extended_file_path(graphic.manifest_path.parent_path())));
     const auto source = ordinary_file_path(native_source);
     const auto relative_main = graphic.main_path.lexically_relative(source);
-    const auto cache_root = ordinary_file_path(fs::weakly_canonical(
-        extended_file_path(fs::path(env::data_folder()) / L"ograf-runtime" / L"packages")));
+    const auto cache_root = package_cache_root(env::data_folder());
     if (!package_cache_)
         package_cache_ = std::make_shared<package_cache>(
             cache_root / boost::uuids::to_string(boost::uuids::random_generator()()));
 
-    std::map<fs::path, std::uint64_t> index;
-    for (auto entry = fs::recursive_directory_iterator(native_source); entry != fs::recursive_directory_iterator(); ++entry) {
-        const auto& path = entry->path();
-        if (ordinary_file_path(path) == cache_root || entry->is_symlink()) {
-            entry.disable_recursion_pending();
-            continue;
-        }
-        if (!entry->is_regular_file()) continue;
-
-        index.emplace(path.lexically_relative(native_source), file_hash(path));
-    }
+    auto index = index_package(native_source, cache_root);
 
     auto& candidates = packages_[source];
     const auto existing = std::ranges::find_if(candidates, [&](const auto& entry) { return entry->files == index; });
@@ -576,7 +566,7 @@ ograf_producer::snapshot_entry(const manifest& graphic)
                 const auto copy = extended_file_path(staging / relative);
                 fs::create_directories(copy.parent_path());
                 fs::copy_file(native_source / relative, copy);
-                if (file_hash(copy) != expected_hash)
+                if (hash_package_file(copy) != expected_hash)
                     throw bridge_error("OGraf package changed while staging assets");
             }
             fs::remove_all(extended_file_path(entry->path));
@@ -612,7 +602,8 @@ ograf_producer::snapshot_entry(const manifest& graphic)
     return {std::move(main), snapshot};
 }
 
-action_result ograf_producer::load(std::shared_ptr<const manifest> graphic,
+action_result ograf_producer::load(manifest_registry&              registry,
+                                   std::shared_ptr<const manifest> graphic,
                                    boost::json::value              data,
                                    const std::optional<int>        cg_layer,
                                    const bool                      play_on_load,
@@ -627,6 +618,8 @@ action_result ograf_producer::load(std::shared_ptr<const manifest> graphic,
 
     const auto access_to_public_internet = capabilities_.access_to_public_internet;
     auto [entry, snapshot] = snapshot_entry(*graphic);
+    graphic = registry.identify_package(graphic, snapshot->entry->files);
+    if (!graphic) throw action_error(409, "OGraf package changed while staging assets");
     return runtime_->load(
         graphic,
         file_url(entry),
@@ -658,15 +651,35 @@ action_result ograf_producer::invoke_custom(const std::string& graphic_instance_
     return runtime_->invoke_custom(graphic_instance_id, std::move(params));
 }
 
-action_result ograf_producer::dispose(const std::string& graphic_instance_id)
+void ograf_producer::withdraw(const std::string& graphic_instance_id,
+                             const std::chrono::steady_clock::time_point deadline)
 {
-    return runtime_->dispose(graphic_instance_id);
+    runtime_->withdraw(graphic_instance_id, deadline);
+}
+
+std::vector<std::string> ograf_producer::presentation_ids(const std::shared_ptr<const manifest>& generation) const
+{
+    return runtime_->presentation_ids(generation);
+}
+
+action_result ograf_producer::dispose(const std::string& graphic_instance_id,
+                                     const bool force,
+                                     const std::function<void()>& before_dispose)
+{
+    return runtime_->dispose(graphic_instance_id, force, before_dispose);
+}
+
+std::optional<graphic_instance> ograf_producer::find(const std::string& graphic_instance_id) const
+{
+    return runtime_->find(graphic_instance_id);
 }
 
 std::optional<graphic_instance> ograf_producer::find_by_cg_layer(const int cg_layer) const
 {
     return runtime_->find_by_cg_layer(cg_layer);
 }
+
+std::vector<graphic_instance> ograf_producer::instances() const { return runtime_->list(); }
 
 core::draw_frame ograf_producer::receive_impl(const core::video_field field, const int nb_samples)
 {
@@ -694,10 +707,28 @@ spl::shared_ptr<ograf_producer> create_ograf_producer(
     const spl::shared_ptr<core::frame_factory>& frame_factory,
     const core::video_format_desc&              format_desc)
 {
-    return spl::make_shared_ptr(std::shared_ptr<ograf_producer>(
+    auto producer = std::shared_ptr<ograf_producer>(
         new ograf_producer(frame_factory, format_desc), [](ograf_producer* producer) {
             defer_ograf_cleanup([producer] { delete producer; });
-        }));
+        });
+    {
+        std::lock_guard lock(live_producers_mutex);
+        std::erase_if(live_producers, [](const auto& entry) { return entry.expired(); });
+        live_producers.emplace_back(producer);
+    }
+    return spl::make_shared_ptr(std::move(producer));
+}
+
+std::vector<std::shared_ptr<ograf_producer>> live_ograf_producers()
+{
+    std::vector<std::shared_ptr<ograf_producer>> result;
+    std::lock_guard lock(live_producers_mutex);
+    std::erase_if(live_producers, [](const auto& entry) { return entry.expired(); });
+    result.reserve(live_producers.size());
+    for (const auto& entry : live_producers) {
+        if (auto producer = entry.lock()) result.push_back(std::move(producer));
+    }
+    return result;
 }
 
 void begin_ograf_producer_shutdown() noexcept { producer_shutdown.store(true); }

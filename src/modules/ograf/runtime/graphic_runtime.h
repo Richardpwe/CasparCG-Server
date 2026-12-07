@@ -87,6 +87,7 @@ class graphic_runtime
                     std::chrono::milliseconds action_timeout,
                     std::chrono::milliseconds dispose_timeout,
                     retain_handler            retain = {});
+    ~graphic_runtime();
 
     action_result load(std::shared_ptr<const manifest> graphic,
                        std::string                     module_url,
@@ -126,6 +127,7 @@ class graphic_runtime
     void          retire_replaced(const std::string& graphic_instance_id) noexcept;
     void          remember_uncertain(const std::string& graphic_instance_id,
                                      const std::optional<std::string>& previous_instance,
+                                     const std::shared_ptr<manifest_lifetime>& lifetime,
                                      const std::shared_ptr<const void>& resources);
     bool          erase_locked(const std::string& graphic_instance_id);
     void          validate_data(const manifest& graphic, const boost::json::value& data) const;
@@ -140,6 +142,7 @@ class graphic_runtime
     {
         std::string                 id;
         std::optional<std::string> previous_instance;
+        std::shared_ptr<manifest_lifetime> lifetime;
         std::shared_ptr<const void>       resources;
     };
 
