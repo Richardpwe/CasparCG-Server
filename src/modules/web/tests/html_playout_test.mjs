@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
-import {writeFile} from 'node:fs/promises';
+import {mkdir, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {join, resolve} from 'node:path';
 import {withPlayout} from './playout.mjs';
@@ -19,6 +19,7 @@ pages.listen(0, '127.0.0.1');
 await ready;
 try {
     await withPlayout({exe, workDir, ffmpeg, videoMode: '720p2500', async setup({template}) {
+        await mkdir(join(resolve(workDir), 'data', 'failed-read.ftd'));
         await writeFile(join(template, 'classic.html'), `<!doctype html>
 <div style="width:260px;height:90px;background:#a030a8"></div>
 <script>
@@ -61,6 +62,13 @@ function update(data) {
             await captureSecond('01-color-after-cef-failure', pixels => pixels.green > 50000);
         });
         await capture('05-original-after-cache-collision', pixels => pixels.magenta > 500 && pixels.green < 10);
+
+        await amcp('PLAY 1-30 GREEN');
+        await amcp('LOADBG 1-30 WHITE');
+        await amcp('CG 1-30 ADD 1 classic 1 failed-read', 501);
+        await capture('06-foreground-survives-failed-ftd-read', pixels => pixels.green > 50000);
+        await amcp('PLAY 1-30');
+        await capture('07-background-survives-failed-ftd-read', pixels => pixels.picture > 55000 && pixels.green < 10);
     });
 } finally {
     pages.closeAllConnections();

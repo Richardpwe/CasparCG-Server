@@ -31,6 +31,13 @@
 
 namespace caspar { namespace core {
 
+struct cg_command_result
+{
+    unsigned int response_code = 202;
+    std::wstring payload;
+    bool succeeded = true;
+};
+
 class cg_proxy
 {
   public:
@@ -50,6 +57,69 @@ class cg_proxy
     virtual void         update(int layer, const std::wstring& data)  = 0;
     virtual std::wstring invoke(int layer, const std::wstring& label) = 0;
 
+    virtual bool uses_json_data() const { return false; }
+
+    virtual cg_command_result add_action(int                 layer,
+                                         const std::wstring& template_name,
+                                         bool                play_on_load,
+                                         const std::wstring& start_from_label,
+                                         const std::wstring& data)
+    {
+        add(layer, template_name, play_on_load, start_from_label, data);
+        return {};
+    }
+
+    // Used only by producers that can keep their previous state until the caller
+    // accepts a prepared replacement. Legacy CG proxies retain add_action().
+    virtual cg_command_result add_action_transactional(int                        layer,
+                                                       const std::wstring&        template_name,
+                                                       bool                       play_on_load,
+                                                       const std::wstring&        start_from_label,
+                                                       const std::wstring&        data,
+                                                       std::function<bool()>      accept)
+    {
+        return {501, L"Transactional CG ADD is not supported by this producer", false};
+    }
+
+    virtual cg_command_result play_action(int layer, const std::wstring&)
+    {
+        play(layer);
+        return {};
+    }
+
+    virtual cg_command_result stop_action(int layer, const std::wstring&)
+    {
+        stop(layer);
+        return {};
+    }
+
+    virtual cg_command_result next_action(int layer, const std::wstring&)
+    {
+        next(layer);
+        return {};
+    }
+
+    virtual cg_command_result update_action(int                 layer,
+                                            const std::wstring& data,
+                                            const std::wstring&)
+    {
+        update(layer, data);
+        return {};
+    }
+
+    virtual cg_command_result invoke_action(int                 layer,
+                                            const std::wstring& label,
+                                            const std::wstring&)
+    {
+        return {201, invoke(layer, label)};
+    }
+
+    virtual cg_command_result remove_action(int layer)
+    {
+        remove(layer);
+        return {};
+    }
+
     static const spl::shared_ptr<cg_proxy>& empty();
 };
 
@@ -57,6 +127,7 @@ using cg_proxy_factory = std::function<spl::shared_ptr<cg_proxy>(const spl::shar
 using cg_producer_factory =
     std::function<spl::shared_ptr<frame_producer>(const frame_producer_dependencies& dependencies,
                                                   const std::wstring&                filename)>;
+using cg_template_resolver = std::function<bool(const std::wstring& filename)>;
 
 class cg_producer_registry
 {
@@ -67,7 +138,8 @@ class cg_producer_registry
                               std::set<std::wstring> file_extensions,
                               cg_proxy_factory       proxy_factory,
                               cg_producer_factory    producer_factory,
-                              bool                   reusable_producer_instance);
+                              bool                   reusable_producer_instance,
+                              cg_template_resolver   template_resolver = {});
 
     spl::shared_ptr<frame_producer> create_producer(const frame_producer_dependencies& dependencies,
                                                     const std::wstring&                filename) const;

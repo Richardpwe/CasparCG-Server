@@ -40,6 +40,7 @@ class layer final
     layer(layer&& other);
 
     layer& operator=(layer&& other);
+    layer clone() const;
 
     void swap(layer& other);
 

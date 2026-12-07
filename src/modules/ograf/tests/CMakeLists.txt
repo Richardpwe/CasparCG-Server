@@ -1,0 +1,29 @@
+add_executable(ograf_manifest_tests
+	test_main.cpp
+	stage_transaction_test.cpp
+	legacy_cg_proxy_test.cpp
+)
+
+set_target_properties(ograf_manifest_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_definitions(ograf_manifest_tests PRIVATE
+	BOOST_JSON_NO_LIB
+	OGRAF_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+)
+target_include_directories(ograf_manifest_tests PRIVATE
+	${CMAKE_SOURCE_DIR}
+)
+target_include_directories(ograf_manifest_tests SYSTEM PRIVATE
+	${BOOST_INCLUDE_PATH}
+)
+target_link_libraries(ograf_manifest_tests PRIVATE core TBB::tbb GLEW::glew)
+if (NOT MSVC)
+	target_link_libraries(ograf_manifest_tests PRIVATE ${Boost_LIBRARIES})
+endif ()
+casparcg_add_build_dependencies(ograf_manifest_tests)
+
+set_target_properties(ograf_manifest_tests PROPERTIES FOLDER tests)
+add_test(NAME ograf.manifest COMMAND ograf_manifest_tests)

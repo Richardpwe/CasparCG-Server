@@ -113,6 +113,7 @@ struct server::impl
     spl::shared_ptr<core::frame_producer_registry>                producer_registry_;
     spl::shared_ptr<core::frame_consumer_registry>                consumer_registry_;
     std::function<void(bool)>                                     shutdown_server_now_;
+    std::vector<module_dependencies::shutdown_callback>           module_shutdown_callbacks_;
 
     impl(const impl&)            = delete;
     impl& operator=(const impl&) = delete;
@@ -141,8 +142,13 @@ struct server::impl
         setup_amcp_command_repo();
         CASPAR_LOG(info) << L"Initialized command repository.";
 
-        module_dependencies dependencies(
-            cg_registry_, producer_registry_, consumer_registry_, amcp_command_repo_wrapper_);
+        module_dependencies dependencies(cg_registry_,
+                                         producer_registry_,
+                                         consumer_registry_,
+                                         amcp_command_repo_wrapper_,
+                                         [this](module_dependencies::shutdown_callback callback) {
+                                             module_shutdown_callbacks_.push_back(std::move(callback));
+                                         });
         initialize_modules(dependencies);
         CASPAR_LOG(info) << L"Initialized modules.";
 
@@ -158,6 +164,9 @@ struct server::impl
 
     ~impl()
     {
+        for (auto callback = module_shutdown_callbacks_.rbegin(); callback != module_shutdown_callbacks_.rend(); ++callback)
+            (*callback)();
+
         std::weak_ptr<boost::asio::io_context> weak_io_context = io_context_;
         io_context_.reset();
         predefined_osc_subscriptions_.clear();

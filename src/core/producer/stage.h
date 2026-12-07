@@ -29,13 +29,17 @@
 #include <common/tweener.h>
 
 #include <core/frame/draw_frame.h>
+#include <core/producer/frame_producer.h>
 #include <core/video_format.h>
 
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace caspar::diagnostics {
@@ -106,6 +110,36 @@ class stage_base
 /**
  * The normal stage implementation.
  */
+struct stage_layer_revision;
+
+struct stage_layer_snapshot
+{
+    stage_layer_snapshot()
+        : foreground(frame_producer::empty())
+        , background(frame_producer::empty())
+    {
+    }
+
+    stage_layer_snapshot(spl::shared_ptr<frame_producer>              foreground,
+                         spl::shared_ptr<frame_producer>              background,
+                         std::shared_ptr<const stage_layer_revision> layer_revision,
+                         std::uint64_t                                stage_revision,
+                         std::uint64_t                                format_epoch)
+        : foreground(std::move(foreground))
+        , background(std::move(background))
+        , layer_revision(std::move(layer_revision))
+        , stage_revision(stage_revision)
+        , format_epoch(format_epoch)
+    {
+    }
+
+    spl::shared_ptr<frame_producer>              foreground;
+    spl::shared_ptr<frame_producer>              background;
+    std::shared_ptr<const stage_layer_revision> layer_revision;
+    std::uint64_t                               stage_revision = 0;
+    std::uint64_t                               format_epoch   = 0;
+};
+
 class stage final : public stage_base
 {
     stage(const stage&);
@@ -132,6 +166,11 @@ class stage final : public stage_base
                                       const spl::shared_ptr<frame_producer>& producer,
                                       bool                                   preview   = false,
                                       bool                                   auto_play = false) override;
+    std::future<stage_layer_snapshot> snapshot_layer(int index);
+    std::future<std::map<int, std::shared_ptr<frame_producer>>> foregrounds();
+    std::future<bool> conditional_install(int                                    index,
+                                          const spl::shared_ptr<frame_producer>& producer,
+                                          stage_layer_snapshot                   expected);
     std::future<void>            preview(int index) override;
     std::future<void>            pause(int index) override;
     std::future<void>            resume(int index) override;

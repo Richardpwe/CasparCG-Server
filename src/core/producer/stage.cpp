@@ -43,6 +43,10 @@
 
 namespace caspar { namespace core {
 
+struct stage_layer_revision
+{
+};
+
 struct stage::impl : public std::enable_shared_from_this<impl>
 {
     int                                 channel_index_;
@@ -50,6 +54,9 @@ struct stage::impl : public std::enable_shared_from_this<impl>
     monitor::state                      state_;
     std::map<int, layer>                layers_;
     std::map<int, tweened_transform>    tweens_;
+    std::map<int, std::weak_ptr<const stage_layer_revision>> layer_revisions_;
+    std::uint64_t                        stage_revision_ = 0;
+    std::uint64_t                        format_epoch_   = 0;
     std::set<int>                       routeSources;
 
     mutable std::mutex      format_desc_mutex_;
@@ -283,12 +290,81 @@ struct stage::impl : public std::enable_shared_from_this<impl>
 
     std::future<void> load(int index, const spl::shared_ptr<frame_producer>& producer, bool preview, bool auto_play)
     {
-        return executor_.begin_invoke([=, this] { get_layer(index).load(producer, preview, auto_play); });
+        return executor_.begin_invoke([=, this] {
+            get_layer(index).load(producer, preview, auto_play);
+            layer_revisions_.erase(index);
+        });
+    }
+
+    std::future<std::map<int, std::shared_ptr<frame_producer>>> foregrounds()
+    {
+        return executor_.begin_invoke([this] {
+            std::map<int, std::shared_ptr<frame_producer>> result;
+            for (const auto& [index, layer] : layers_) {
+                if (auto producer = layer.foreground(); producer != frame_producer::empty())
+                    result.emplace(index, std::shared_ptr<frame_producer>(std::move(producer)));
+            }
+            return result;
+        });
+    }
+
+    stage_layer_snapshot current_snapshot(int index) const
+    {
+        const auto found    = layers_.find(index);
+        const auto revision = layer_revisions_.find(index);
+        return {
+            found == layers_.end() ? frame_producer::empty() : found->second.foreground(),
+            found == layers_.end() ? frame_producer::empty() : found->second.background(),
+            revision == layer_revisions_.end() ? nullptr : revision->second.lock(),
+            stage_revision_,
+            format_epoch_,
+        };
+    }
+
+    std::future<stage_layer_snapshot> snapshot_layer(int index)
+    {
+        return executor_.begin_invoke([=, this] {
+            // Only outstanding snapshots own their layer revision. Mutations erase their entry.
+            std::erase_if(layer_revisions_, [](const auto& entry) { return entry.second.expired(); });
+            auto snapshot = current_snapshot(index);
+            if (!snapshot.layer_revision) {
+                snapshot.layer_revision = std::make_shared<const stage_layer_revision>();
+                layer_revisions_[index]  = snapshot.layer_revision;
+            }
+            return snapshot;
+        });
+    }
+
+    std::future<bool> conditional_install(int                                    index,
+                                          const spl::shared_ptr<frame_producer>& producer,
+                                          stage_layer_snapshot                   expected)
+    {
+        return executor_.begin_invoke([=, this] {
+            const auto actual = current_snapshot(index);
+            if (!expected.layer_revision || actual.foreground != expected.foreground ||
+                actual.background != expected.background ||
+                actual.layer_revision != expected.layer_revision ||
+                actual.stage_revision != expected.stage_revision || actual.format_epoch != expected.format_epoch) {
+                return false;
+            }
+            // Preserve foreground, background and pause state if a producer callback throws.
+            // Only the final swap commits the prepared layer to the Stage.
+            auto& target = get_layer(index);
+            auto replacement = target.clone();
+            replacement.load(producer, false, false);
+            replacement.play();
+            target.swap(replacement);
+            layer_revisions_.erase(index);
+            return true;
+        });
     }
 
     std::future<void> preview(int index)
     {
-        return executor_.begin_invoke([=, this] { get_layer(index).preview(); });
+        return executor_.begin_invoke([=, this] {
+            get_layer(index).preview();
+            layer_revisions_.erase(index);
+        });
     }
 
     std::future<void> pause(int index)
@@ -303,22 +379,35 @@ struct stage::impl : public std::enable_shared_from_this<impl>
 
     std::future<void> play(int index)
     {
-        return executor_.begin_invoke([=, this] { get_layer(index).play(); });
+        return executor_.begin_invoke([=, this] {
+            get_layer(index).play();
+            layer_revisions_.erase(index);
+        });
     }
 
     std::future<void> stop(int index)
     {
-        return executor_.begin_invoke([=, this] { get_layer(index).stop(); });
+        return executor_.begin_invoke([=, this] {
+            get_layer(index).stop();
+            layer_revisions_.erase(index);
+        });
     }
 
     std::future<void> clear(int index)
     {
-        return executor_.begin_invoke([=, this] { layers_.erase(index); });
+        return executor_.begin_invoke([=, this] {
+            layers_.erase(index);
+            layer_revisions_.erase(index);
+        });
     }
 
     std::future<void> clear()
     {
-        return executor_.begin_invoke([=, this] { layers_.clear(); });
+        return executor_.begin_invoke([=, this] {
+            layers_.clear();
+            layer_revisions_.clear();
+            ++stage_revision_;
+        });
     }
 
     std::future<void> swap_layers(const std::shared_ptr<stage>& other, bool swap_transforms)
@@ -334,6 +423,10 @@ struct stage::impl : public std::enable_shared_from_this<impl>
             auto other_layers = other_impl->layers_ | boost::adaptors::map_values;
 
             std::swap(layers_, other_impl->layers_);
+            layer_revisions_.clear();
+            other_impl->layer_revisions_.clear();
+            ++stage_revision_;
+            ++other_impl->stage_revision_;
 
             if (swap_transforms)
                 std::swap(tweens_, other_impl->tweens_);
@@ -346,6 +439,8 @@ struct stage::impl : public std::enable_shared_from_this<impl>
     {
         return executor_.begin_invoke([=, this] {
             std::swap(get_layer(index), get_layer(other_index));
+            layer_revisions_.erase(index);
+            layer_revisions_.erase(other_index);
 
             if (swap_transforms)
                 std::swap(tweens_[index], tweens_[other_index]);
@@ -363,6 +458,8 @@ struct stage::impl : public std::enable_shared_from_this<impl>
             auto& other_layer = other_impl->get_layer(other_index);
 
             std::swap(my_layer, other_layer);
+            layer_revisions_.erase(index);
+            other_impl->layer_revisions_.erase(other_index);
 
             if (swap_transforms) {
                 auto& my_tween    = tweens_[index];
@@ -425,6 +522,8 @@ struct stage::impl : public std::enable_shared_from_this<impl>
             }
 
             layers_.clear();
+            layer_revisions_.clear();
+            ++format_epoch_;
         });
     }
 };
@@ -458,6 +557,23 @@ std::future<frame_transform> stage::get_current_transform(int index) { return im
 std::future<void> stage::load(int index, const spl::shared_ptr<frame_producer>& producer, bool preview, bool auto_play)
 {
     return impl_->load(index, producer, preview, auto_play);
+}
+
+std::future<std::map<int, std::shared_ptr<frame_producer>>> stage::foregrounds()
+{
+    return impl_->foregrounds();
+}
+
+std::future<stage_layer_snapshot> stage::snapshot_layer(int index)
+{
+    return impl_->snapshot_layer(index);
+}
+
+std::future<bool> stage::conditional_install(int                                    index,
+                                             const spl::shared_ptr<frame_producer>& producer,
+                                             stage_layer_snapshot                   expected)
+{
+    return impl_->conditional_install(index, producer, std::move(expected));
 }
 std::future<void> stage::preview(int index) { return impl_->preview(index); }
 std::future<void> stage::pause(int index) { return impl_->pause(index); }

@@ -175,6 +175,12 @@ layer& layer::operator=(layer&& other)
     return *this;
 }
 void layer::swap(layer& other) { impl_.swap(other.impl_); }
+layer layer::clone() const
+{
+    layer copy(impl_->format_desc_);
+    copy.impl_ = spl::make_shared<impl>(*impl_);
+    return copy;
+}
 void layer::load(spl::shared_ptr<frame_producer> frame_producer, bool preview, bool auto_play)
 {
     return impl_->load(std::move(frame_producer), preview, auto_play);
