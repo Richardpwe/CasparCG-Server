@@ -7,6 +7,7 @@ resources
 .vscode
 CMakeFiles
 casparcg_server
+src/modules/ograf/tests/node_modules
 
 dist
 build

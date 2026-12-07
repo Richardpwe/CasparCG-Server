@@ -51,4 +51,20 @@ if (NODE_EXECUTABLE)
 			${CMAKE_CURRENT_SOURCE_DIR}/../host/ograf_host.html
 			${CMAKE_CURRENT_SOURCE_DIR}/fixtures
 	)
+	set(OGRAF_OPENAPI_CAPTURE "${CMAKE_CURRENT_BINARY_DIR}/ograf-openapi-responses.json")
+	add_test(
+		NAME ograf.openapi.capture
+		COMMAND $<TARGET_FILE:ograf_manifest_tests> --run_test=api_openapi_contract_capture --log_level=nothing
+	)
+	set_tests_properties(ograf.openapi.capture PROPERTIES
+		ENVIRONMENT "OGRAF_OPENAPI_CAPTURE=${OGRAF_OPENAPI_CAPTURE}"
+		FIXTURES_SETUP ograf-openapi-capture
+	)
+	add_test(
+		NAME ograf.openapi
+		COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/openapi_contract_test.mjs
+			${CMAKE_CURRENT_SOURCE_DIR}/../spec/v1/open-api/server-api.yaml
+			${OGRAF_OPENAPI_CAPTURE}
+	)
+	set_tests_properties(ograf.openapi PROPERTIES FIXTURES_REQUIRED ograf-openapi-capture)
 endif ()

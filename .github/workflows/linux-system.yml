@@ -204,6 +204,8 @@ jobs:
                   sudo apt-get -y install ninja-build
                   ln -s tools/linux/deb/ubuntu-noble/debian ./
                   sudo apt-get -y build-dep .
+            - name: Install OGraf contract test dependencies
+              run: npm ci --prefix src/modules/ograf/tests --ignore-scripts --no-audit --no-fund
             - name: Build and test OGraf
               run: |
                   cmake -S src -B build-ograf -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_OGRAF=ON

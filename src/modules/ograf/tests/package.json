@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "name": "casparcg-ograf-contract-tests",
+  "version": "1.0.0",
+  "description": "Test-only OpenAPI contract validation for the native OGraf API",
+  "devDependencies": {
+    "ajv": "8.17.1",
+    "yaml": "2.8.1"
+  }
+}

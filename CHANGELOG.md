@@ -2,6 +2,7 @@ CasparCG Unreleased
 ==========================================
 
 * Add opt-in native OGraf v1 playout through AMCP, with visible intros, independent Play results, and protection for occupied layers.
+* Add the EBU OGraf REST API with shared playout, explicit browser origin configuration, and revision-aware Force-Delete.
 
 CasparCG 2.5.1 Stable
 ==========================================

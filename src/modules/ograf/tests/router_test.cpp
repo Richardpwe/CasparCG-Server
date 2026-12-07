@@ -1571,3 +1571,129 @@ BOOST_AUTO_TEST_CASE(api_http_times_out_a_slow_thumbnail_write)
     BOOST_TEST(recovered);
     std::filesystem::remove_all(root);
 }
+
+// Pinned OpenAPI request and response capture.
+BOOST_AUTO_TEST_CASE(api_openapi_contract_capture)
+{
+    const auto* output_path = std::getenv("OGRAF_OPENAPI_CAPTURE");
+    if (output_path == nullptr || *output_path == '\0') {
+        return; // The dedicated CTest fixture supplies the capture destination.
+    }
+
+    const auto root = api_test_root();
+    add_api_graphic(root, "com.example.contract", R"([{"file":"thumbnail.png"}])");
+    write_binary_file(root / "thumbnail.png", png_image("contract"));
+
+    caspar::ograf::manifest_registry registry(root);
+    empty_graphics_service           service;
+    service.target_available = true;
+    caspar::protocol::ograf::router router(registry, service, "/ograf/v1", "contract-test");
+    boost::json::array records;
+
+    const auto capture = [&](const std::string& method,
+                             const std::string& operation_path,
+                             const std::string& target,
+                             const std::string& body = {}) {
+        const auto response = router.route({method, target, body});
+        boost::json::object record{
+            {"method", method},
+            {"path", operation_path},
+            {"status", response.status},
+            {"contentType", response.content_type},
+            {"transport", "router"},
+        };
+        if (!body.empty() && response.status < 300) record["requestBody"] = boost::json::parse(body);
+        if (response.content_type == "application/json") {
+            record["body"] = boost::json::parse(response.body);
+        } else {
+            record["bodyLength"] = response.body.size();
+        }
+        records.emplace_back(std::move(record));
+    };
+
+    const std::string prefix = "/ograf/v1/renderers/casparcg";
+    const std::string action_body =
+        R"({"renderTarget":{"channel":1,"layer":20},"graphicInstanceId":"instance-1","params":{}})";
+    capture("GET", "/", "/ograf/v1/");
+    capture("GET", "/graphics", "/ograf/v1/graphics");
+    capture("GET", "/graphics/{graphicId}", "/ograf/v1/graphics/com.example.contract");
+    capture("GET", "/graphics/{graphicId}/thumbnail",
+            "/ograf/v1/graphics/com.example.contract/thumbnail?file=thumbnail.png");
+    capture("GET", "/renderers", "/ograf/v1/renderers");
+    capture("GET", "/renderers/{rendererId}", prefix);
+    capture("GET", "/renderers/{rendererId}/target",
+            prefix + "/target?renderTarget=%7B%22channel%22%3A1%2C%22layer%22%3A20%7D");
+    capture("POST", "/renderers/{rendererId}/customActions/{customActionId}",
+            prefix + "/customActions/unsupported", "{}");
+    capture("POST", "/renderers/{rendererId}/target/graphicInstance/load",
+            prefix + "/target/graphicInstance/load",
+            R"({"renderTarget":{"channel":1,"layer":20},"graphicId":"com.example.contract","params":{"data":{}}})");
+    capture("POST", "/renderers/{rendererId}/target/graphicInstance/playAction",
+            prefix + "/target/graphicInstance/playAction", action_body);
+    capture("POST", "/renderers/{rendererId}/target/graphicInstance/updateAction",
+            prefix + "/target/graphicInstance/updateAction",
+            R"({"renderTarget":{"channel":1,"layer":20},"graphicInstanceId":"instance-1","params":{"data":{}}})");
+    capture("POST", "/renderers/{rendererId}/target/graphicInstance/stopAction",
+            prefix + "/target/graphicInstance/stopAction", action_body);
+    capture("POST", "/renderers/{rendererId}/target/graphicInstance/customActions/{customActionId}",
+            prefix + "/target/graphicInstance/customActions/highlight",
+            R"({"renderTarget":{"channel":1,"layer":20},"graphicInstanceId":"instance-1","params":{"payload":null}})");
+    capture("PUT", "/renderers/{rendererId}/target/graphicInstance/clear",
+            prefix + "/target/graphicInstance/clear", R"({"filters":[]})");
+    capture("GET", "/graphics/{graphicId}/thumbnail",
+            "/ograf/v1/graphics/com.example.contract/thumbnail");
+
+    action_gate held;
+    caspar::protocol::ograf::http_server server(router, {"127.0.0.1", 0});
+    asio::io_context context;
+    const auto capture_http = [&](tcp::socket socket, const std::string& method, const std::string& path) {
+        const auto response = read_loopback_response(socket);
+        records.emplace_back(boost::json::object{
+            {"method", method}, {"path", path}, {"status", response.result_int()},
+            {"contentType", std::string(response[http::field::content_type])}, {"transport", "http"},
+            {"body", boost::json::parse(response.body())},
+        });
+        return response.result_int();
+    };
+    capture_http(send_loopback_request(context, server.port(), http::verb::get, "/ograf/v1/"), "GET", "/");
+    service.play_override = [&] {
+        held.hold();
+        return caspar::ograf::action_result{200, "OK", {}, 1, "instance-1"};
+    };
+    const auto send_play = [&] {
+        return send_loopback_request(context, server.port(), http::verb::post,
+                                     prefix + "/target/graphicInstance/playAction", action_body);
+    };
+    std::vector<tcp::socket> plays;
+    for (int i = 0; i < 4; ++i) plays.push_back(send_play());
+    BOOST_REQUIRE(held.wait_for_calls(4));
+    BOOST_TEST(capture_http(send_play(), "POST", "/renderers/{rendererId}/target/graphicInstance/playAction") == 500U);
+    held.release();
+    for (auto& play : plays) BOOST_TEST(read_loopback_response(play).result_int() == 200U);
+
+    service.play_override = []() -> caspar::ograf::action_result {
+        throw caspar::ograf::graphic_exception("Graphic rejected its promise");
+    };
+    capture("POST", "/renderers/{rendererId}/target/graphicInstance/playAction",
+            prefix + "/target/graphicInstance/playAction", action_body);
+    service.play_override = []() -> caspar::ograf::action_result {
+        throw caspar::ograf::bridge_timeout("Renderer action timed out");
+    };
+    capture("POST", "/renderers/{rendererId}/target/graphicInstance/playAction",
+            prefix + "/target/graphicInstance/playAction", action_body);
+    service.play_override = []() -> caspar::ograf::action_result {
+        throw caspar::ograf::bridge_error("Renderer bridge closed");
+    };
+    const auto closed = router.route({"POST", prefix + "/target/graphicInstance/playAction", action_body});
+    BOOST_TEST(closed.status == 500U);
+    BOOST_TEST(boost::json::parse(closed.body).as_object().at("detail").as_string() == "Renderer bridge closed");
+
+    capture("DELETE", "/graphics/{graphicId}", "/ograf/v1/graphics/com.example.contract");
+
+    std::ofstream output(output_path, std::ios::binary);
+    BOOST_REQUIRE(output.good());
+    output << boost::json::serialize(records);
+    output.close();
+    BOOST_REQUIRE(output.good());
+    std::filesystem::remove_all(root);
+}

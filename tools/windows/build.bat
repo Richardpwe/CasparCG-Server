@@ -30,6 +30,10 @@ msbuild "CasparCG Server.sln" /p:Configuration=Release /m:%NUMBER_OF_PROCESSORS%
 
 :: Run tests before packaging
 echo Testing...
+if "%ENABLE_OGRAF%"=="ON" (
+    where node >nul || goto :error
+    call npm ci --prefix ..\src\modules\ograf\tests --ignore-scripts --no-audit --no-fund || goto :error
+)
 set "PATH=%CD%\shell\Release;%PATH%"
 ctest --test-dir . -C Release -E "^ograf[.]" --no-tests=error --output-on-failure || goto :error
 if "%ENABLE_OGRAF%"=="ON" (
