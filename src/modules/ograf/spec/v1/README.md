@@ -8,5 +8,5 @@ published by the European Broadcasting Union.
 - Snapshot date: 2026-10-28
 
 The upstream license is included as `LICENSE.ebu-ograf`. Update this snapshot
-only as an explicit, reviewed change together with the parser and schema
+only as an explicit, reviewed change together with the parser and contract
 tests that depend on it.
