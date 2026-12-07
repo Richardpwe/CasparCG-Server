@@ -857,6 +857,55 @@ ${graphicModule}
     assert.ok(!root.children.includes(firstShared));
     assert.equal(secondShared.style.visibility, "visible");
     assert.ok((await reply(dispatch("dispose", {}, {graphicInstanceId: sharedIds[1]}))).ok);
+
+    const disposedAtShutdownId = "active-explicit-dispose-at-shutdown";
+    const disposedAtShutdownFields = {graphicInstanceId: disposedAtShutdownId, moduleUrl};
+    assert.ok((await reply(dispatch("load", {data: {}}, disposedAtShutdownFields))).ok);
+    let startActiveDispose;
+    let finishActiveDispose;
+    const activeDisposeStarted = new Promise(resolve => { startActiveDispose = resolve; });
+    const activeDisposeFinished = new Promise(resolve => { finishActiveDispose = resolve; });
+    const active = root.children.find(child => child.children[0]?.dataset.graphicInstanceId === disposedAtShutdownId);
+    active.children[0].dispose = () => {
+        startActiveDispose();
+        return activeDisposeFinished;
+    };
+    const activeDispose = dispatch("dispose", {disposeToken: "active-dispose-token"}, disposedAtShutdownFields);
+    await activeDisposeStarted;
+
+    const retireAtShutdownId = "retire-at-shutdown";
+    const retireAtShutdownFields = {graphicInstanceId: retireAtShutdownId, moduleUrl};
+    assert.ok((await reply(dispatch("load", {data: {}}, retireAtShutdownFields))).ok);
+
+    const shutdownId = "held-load-at-shutdown";
+    let releaseShutdownLoad;
+    let startedShutdownLoad;
+    const shutdownLoadStarted = new Promise(resolve => { startedShutdownLoad = resolve; });
+    globalThis.__ografTestOnLoadStarted = startedShutdownLoad;
+    globalThis.__ografTestLoadGate = new Promise(resolve => { releaseShutdownLoad = resolve; });
+    window.__casparOgraphDispatch({requestId: "held-load", operation: "prepare", graphicInstanceId: shutdownId,
+        moduleUrl, params: {testWaitForLoad: true}});
+    await shutdownLoadStarted;
+    window.__casparOgraphDispatch({requestId: "held-discard", operation: "discard", graphicInstanceId: shutdownId});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!releaseMessages.includes(shutdownId));
+    const retireAtShutdown = dispatch("retire", {disposeTimeoutMs: 200}, retireAtShutdownFields);
+    window.__casparOgraphQuiesce();
+    finishActiveDispose({statusCode: 200});
+    assert.ok((await reply(activeDispose)).ok);
+    assert.ok(!root.children.includes(active));
+    assert.deepEqual(disposedMessages.filter(message => message.graphicInstanceId === disposedAtShutdownId),
+        [{type: "disposed", graphicInstanceId: disposedAtShutdownId, disposeToken: "active-dispose-token"}]);
+    releaseShutdownLoad();
+    assert.ok((await reply("held-discard")).ok);
+    assert.ok(releaseMessages.includes(shutdownId));
+    assert.ok(!calls.some(([operation, id]) => operation === "dispose" && id === shutdownId));
+    assert.ok((await reply(retireAtShutdown)).ok);
+    for (const deadline = Date.now() + 2000; !releaseMessages.includes(retireAtShutdownId);) {
+        assert.ok(Date.now() < deadline, "Retirement still holds the package after shutdown");
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.ok(!calls.some(([operation, id]) => operation === "dispose" && id === retireAtShutdownId));
 } finally {
     await Promise.all([
         rm(hostModulePath, {force: true}),

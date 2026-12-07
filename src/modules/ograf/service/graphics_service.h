@@ -57,12 +57,6 @@ struct located_instance
     graphic_instance instance;
 };
 
-class batch_interrupted : public std::runtime_error
-{
-  public:
-    using std::runtime_error::runtime_error;
-};
-
 class graphics_service_interface
 {
   public:

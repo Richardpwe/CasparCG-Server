@@ -61,6 +61,12 @@ struct graphic_data_state
     boost::json::value value;
 };
 
+class batch_interrupted : public std::runtime_error
+{
+  public:
+    using std::runtime_error::runtime_error;
+};
+
 struct graphic_instance
 {
     std::string                     id;
@@ -136,7 +142,7 @@ class graphic_runtime
     void          activate(const std::string& graphic_instance_id);
     void          rollback_commit(const std::string& graphic_instance_id,
                                   const std::optional<std::string>& previous_instance);
-    void          reconcile_uncertain_commits();
+    void          reconcile_uncertain_commits(const std::function<void()>& before_step = {});
 
     struct uncertain_commit
     {

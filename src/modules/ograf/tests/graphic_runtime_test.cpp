@@ -823,6 +823,39 @@ BOOST_AUTO_TEST_CASE(runtime_retries_unconfirmed_discard_before_next_load)
     BOOST_TEST(prepare_count == 2);
 }
 
+BOOST_AUTO_TEST_CASE(runtime_clear_does_not_discard_after_shutdown_begins_during_host_status)
+{
+    bool failed_load = false;
+    bool closing = false;
+    unsigned discard_requests = 0;
+    unsigned dispose_requests = 0;
+    caspar::ograf::graphic_runtime runtime(
+        [&](boost::json::object request, std::chrono::milliseconds) -> boost::json::value {
+            const std::string operation = request.at("operation").as_string().c_str();
+            if (failed_load && operation == "prepare") return {{"statusCode", 422}};
+            if (operation == "discard") {
+                ++discard_requests;
+                if (!closing) throw caspar::ograf::bridge_timeout("discard acknowledgement lost");
+            }
+            if (operation == "status") {
+                closing = true;
+                return {{"statusCode", 200}, {"result", {{"state", "pending"}}}};
+            }
+            if (operation == "dispose") ++dispose_requests;
+            return successful_response(request);
+        }, 30s, 5s);
+    const auto healthy = runtime.load(test_manifest(), "file:///graphic/main.mjs", {{"name", "Healthy"}}, {}, 1, true);
+    failed_load = true;
+    BOOST_TEST(runtime.load(test_manifest(), "file:///graphic/main.mjs", {{"name", "Failed"}}, {}, 2, false).status_code
+               == 422);
+    BOOST_CHECK_THROW(runtime.dispose(healthy.graphic_instance_id, false, [&] {
+        if (closing) throw caspar::ograf::batch_interrupted("shutdown");
+    }), caspar::ograf::batch_interrupted);
+    BOOST_TEST(discard_requests == 1u);
+    BOOST_TEST(dispose_requests == 0u);
+    BOOST_TEST(runtime.dispose(healthy.graphic_instance_id).status_code == 200);
+}
+
 BOOST_AUTO_TEST_CASE(runtime_stops_a_healthy_layer_while_a_detached_candidate_is_cleaning_up)
 {
     bool hold_candidate = false;

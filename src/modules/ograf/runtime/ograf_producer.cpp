@@ -132,6 +132,8 @@ std::mutex                     cleanup_mutex;
 std::unique_ptr<cleanup_queue> cleanup_worker;
 std::atomic_bool               producer_shutdown{false};
 bool                          cleanup_drained = false;
+std::mutex                browsers_mutex;
+std::vector<std::weak_ptr<web::producer>> browsers;
 
 struct host_packages
 {
@@ -509,6 +511,12 @@ ograf_producer::ograf_producer(const spl::shared_ptr<core::frame_factory>& frame
         access_to_public_internet,
         std::move(resolve_local_file));
     web_ = std::shared_ptr<web::producer>(rendered);
+    {
+        std::lock_guard lock(browsers_mutex);
+        std::erase_if(browsers, [](const auto& browser) { return browser.expired(); });
+        if (producer_shutdown.load()) throw batch_interrupted("OGraf renderer is shutting down");
+        browsers.emplace_back(web_);
+    }
 
 }
 
@@ -731,7 +739,21 @@ std::vector<std::shared_ptr<ograf_producer>> live_ograf_producers()
     return result;
 }
 
-void begin_ograf_producer_shutdown() noexcept { producer_shutdown.store(true); }
+void begin_ograf_producer_shutdown() noexcept
+{
+    std::lock_guard lock(browsers_mutex);
+    producer_shutdown.store(true);
+    for (const auto& candidate : browsers) {
+        try {
+            if (const auto browser = candidate.lock()) {
+                browser->execute_javascript(L"window.__casparOgraphQuiesce?.();");
+            }
+        } catch (const std::exception& error) {
+            CASPAR_LOG(warning) << L"[ograf] Could not notify browser of shutdown: " << u16(error.what());
+        }
+    }
+    browsers.clear();
+}
 
 bool ograf_producer_shutting_down() noexcept { return producer_shutdown.load(); }
 

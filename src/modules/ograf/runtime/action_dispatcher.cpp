@@ -10,6 +10,7 @@
  */
 
 #include "action_dispatcher.h"
+#include "graphic_runtime.h"
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -143,6 +144,8 @@ bool action_dispatcher::handle_message(const std::string& message, const dispose
         }
         if (kind == "renderer-timeout") {
             pending->promise.set_exception(std::make_exception_ptr(bridge_timeout(message_text)));
+        } else if (kind == "server-shutdown") {
+            pending->promise.set_exception(std::make_exception_ptr(batch_interrupted(message_text)));
         } else if (kind == "graphic-exception") {
             pending->promise.set_exception(std::make_exception_ptr(graphic_exception(message_text)));
         } else {

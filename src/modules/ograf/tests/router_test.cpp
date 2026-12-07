@@ -6,8 +6,18 @@
 #include <modules/ograf/runtime/action_dispatcher.h>
 #include <modules/ograf/service/graphics_service.h>
 
+#include <protocol/ograf/http_server.h>
 #include <protocol/ograf/router.h>
 
+#include <boost/asio/connect.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/core/tcp_stream.hpp>
+#include <boost/beast/http/read.hpp>
+#include <boost/beast/http/string_body.hpp>
+#include <boost/beast/http/write.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
@@ -1080,5 +1090,484 @@ BOOST_AUTO_TEST_CASE(api_control_routes_map_openapi_requests_to_graphics_service
     BOOST_TEST(clear.status == 200);
     BOOST_TEST(service.clear_called);
 
+    std::filesystem::remove_all(root);
+}
+
+// Loopback transport tests.
+BOOST_AUTO_TEST_CASE(api_http_server_serves_router_over_loopback_with_cors)
+{
+    namespace asio  = boost::asio;
+    namespace beast = boost::beast;
+    namespace http  = beast::http;
+    using tcp       = asio::ip::tcp;
+
+    const auto                           root = api_test_root();
+    caspar::ograf::manifest_registry     registry(root);
+    empty_graphics_service               service;
+    caspar::protocol::ograf::router      router(registry, service, "/ograf/v1", "test-version");
+    caspar::protocol::ograf::http_server server(router, caspar::protocol::ograf::http_server_config{"127.0.0.1", 0});
+
+    asio::io_context  context;
+    beast::tcp_stream stream(context);
+    stream.connect({asio::ip::make_address("127.0.0.1"), server.port()});
+
+    http::request<http::string_body> request{http::verb::get, "/ograf/v1/", 11};
+    request.set(http::field::host, "127.0.0.1");
+    http::write(stream, request);
+
+    beast::flat_buffer                buffer;
+    http::response<http::string_body> response;
+    http::read(stream, buffer, response);
+
+    BOOST_TEST(response.result_int() == 200);
+    BOOST_TEST(response[http::field::access_control_allow_origin].empty());
+    BOOST_TEST(boost::json::parse(response.body()).as_object().at("version").as_string() == "test-version");
+
+    boost::system::error_code ignored;
+    stream.socket().shutdown(tcp::socket::shutdown_both, ignored);
+    std::filesystem::remove_all(root);
+}
+
+BOOST_AUTO_TEST_CASE(api_http_server_serves_thumbnail_binary_headers_and_cors)
+{
+    namespace asio  = boost::asio;
+    namespace beast = boost::beast;
+    namespace http  = beast::http;
+    using tcp       = asio::ip::tcp;
+
+    const auto root = api_test_root();
+    add_api_graphic(root, "com.example.http-thumbnail", R"([{"file":"images/thumb + one.png"}])");
+    const auto image = png_image("http-binary-payload");
+    write_binary_file(root / "images" / "thumb + one.png", image);
+
+    caspar::ograf::manifest_registry     registry(root);
+    empty_graphics_service               service;
+    caspar::protocol::ograf::router      router(registry, service, "/ograf/v1", "test-version");
+    caspar::protocol::ograf::http_server server(router, caspar::protocol::ograf::http_server_config{"127.0.0.1", 0});
+
+    asio::io_context  context;
+    beast::tcp_stream stream(context);
+    stream.connect({asio::ip::make_address("127.0.0.1"), server.port()});
+
+    http::request<http::string_body> request{
+        http::verb::get,
+        "/ograf/v1/graphics/com.example.http-thumbnail/thumbnail?file=images%2Fthumb%20%2B%20one.png",
+        11};
+    request.set(http::field::host, "127.0.0.1");
+    http::write(stream, request);
+
+    beast::flat_buffer                buffer;
+    http::response<http::string_body> response;
+    http::read(stream, buffer, response);
+
+    BOOST_TEST(response.result_int() == 200);
+    BOOST_TEST(response[http::field::content_type] == "image/png");
+    BOOST_TEST(response[http::field::content_length] == std::to_string(image.size()));
+    BOOST_TEST(response[http::field::access_control_allow_origin].empty());
+    BOOST_TEST(response[http::field::cache_control] == "private, max-age=300");
+    BOOST_TEST(!response[http::field::etag].empty());
+    BOOST_TEST(!response[http::field::last_modified].empty());
+    BOOST_TEST(response["X-Content-Type-Options"] == "nosniff");
+    BOOST_TEST(response.body() == image);
+
+    boost::system::error_code ignored;
+    stream.socket().shutdown(tcp::socket::shutdown_both, ignored);
+    std::filesystem::remove_all(root);
+}
+
+BOOST_AUTO_TEST_CASE(api_http_server_rejects_oversized_bodies_with_problem_response)
+{
+    namespace asio  = boost::asio;
+    namespace beast = boost::beast;
+    namespace http  = beast::http;
+    using tcp       = asio::ip::tcp;
+
+    const auto                           root = api_test_root();
+    caspar::ograf::manifest_registry     registry(root);
+    empty_graphics_service               service;
+    caspar::protocol::ograf::router      router(registry, service, "/ograf/v1", "test-version");
+    caspar::protocol::ograf::http_server server(router, caspar::protocol::ograf::http_server_config{"127.0.0.1", 0});
+
+    asio::io_context  context;
+    beast::tcp_stream stream(context);
+    stream.connect({asio::ip::make_address("127.0.0.1"), server.port()});
+
+    const std::string target = "/ograf/v1/renderers/casparcg/target/graphicInstance/load";
+    const std::string request = "POST " + target + " HTTP/1.1\r\n"
+                                "Host: 127.0.0.1\r\n"
+                                "Content-Type: application/json\r\n"
+                                "Content-Length: 4194305\r\n\r\n";
+    asio::write(stream.socket(), asio::buffer(request));
+
+    beast::flat_buffer                buffer;
+    http::response<http::string_body> response;
+    http::read(stream, buffer, response);
+
+    BOOST_TEST(response.result_int() == 413);
+    BOOST_TEST(response[http::field::content_type] == "application/json");
+    BOOST_TEST(response[http::field::access_control_allow_origin].empty());
+    const auto problem = boost::json::parse(response.body()).as_object();
+    BOOST_TEST(problem.at("title").as_string() == "Payload Too Large");
+    BOOST_TEST(problem.at("status").as_int64() == 413);
+    BOOST_TEST(problem.at("instance").as_string() == target);
+
+    boost::system::error_code ignored;
+    stream.socket().shutdown(tcp::socket::shutdown_both, ignored);
+    std::filesystem::remove_all(root);
+}
+
+BOOST_AUTO_TEST_CASE(api_http_server_serves_independent_actions_concurrently)
+{
+    namespace asio  = boost::asio;
+    namespace beast = boost::beast;
+    namespace http  = beast::http;
+
+    const auto                           root = api_test_root();
+    caspar::ograf::manifest_registry     registry(root);
+    empty_graphics_service               service;
+    caspar::protocol::ograf::router      router(registry, service, "/ograf/v1", "test-version");
+    caspar::protocol::ograf::http_server server(router, caspar::protocol::ograf::http_server_config{"127.0.0.1", 0});
+
+    std::mutex              mutex;
+    std::condition_variable entered;
+    int                     active     = 0;
+    bool                    concurrent = false;
+    service.play_override = [&] {
+        std::unique_lock lock(mutex);
+        ++active;
+        if (active == 2) {
+            concurrent = true;
+            entered.notify_all();
+        }
+        entered.wait_for(lock, std::chrono::seconds(2), [&] { return concurrent; });
+        --active;
+        return caspar::ograf::action_result{200, "OK", {}, 0, "instance-1"};
+    };
+
+    const auto send_play = [port = server.port()] {
+        asio::io_context  context;
+        beast::tcp_stream stream(context);
+        stream.connect({asio::ip::make_address("127.0.0.1"), port});
+
+        http::request<http::string_body> request{
+            http::verb::post,
+            "/ograf/v1/renderers/casparcg/target/graphicInstance/playAction",
+            11};
+        request.set(http::field::host, "127.0.0.1");
+        request.set(http::field::content_type, "application/json");
+        request.body() = R"({"renderTarget":{"channel":1,"layer":20},"graphicInstanceId":"instance-1","params":{"delta":1}})";
+        request.prepare_payload();
+        http::write(stream, request);
+
+        beast::flat_buffer                buffer;
+        http::response<http::string_body> response;
+        http::read(stream, buffer, response);
+        return response.result_int();
+    };
+
+    auto first  = std::async(std::launch::async, send_play);
+    auto second = std::async(std::launch::async, send_play);
+
+    BOOST_TEST(first.get() == 200);
+    BOOST_TEST(second.get() == 200);
+    BOOST_TEST(concurrent);
+
+    std::filesystem::remove_all(root);
+}
+
+namespace {
+
+namespace asio = boost::asio;
+namespace http = boost::beast::http;
+using tcp = asio::ip::tcp;
+
+class action_gate
+{
+  public:
+    void hold()
+    {
+        std::unique_lock lock(mutex_);
+        ++calls_;
+        changed_.notify_all();
+        if (!changed_.wait_for(lock, std::chrono::seconds(15), [&] { return released_; }))
+            throw std::runtime_error("Test did not release the pending action");
+        ++completions_;
+    }
+
+    bool wait_for_calls(unsigned count)
+    {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(5), [&] { return calls_ >= count; });
+    }
+
+    void release()
+    {
+        std::lock_guard lock(mutex_);
+        released_ = true;
+        changed_.notify_all();
+    }
+
+    unsigned completions()
+    {
+        std::lock_guard lock(mutex_);
+        return completions_;
+    }
+
+  private:
+    std::mutex              mutex_;
+    std::condition_variable changed_;
+    unsigned                calls_ = 0;
+    unsigned                completions_ = 0;
+    bool                    released_ = false;
+};
+
+class held_graphics_service final : public empty_graphics_service
+{
+  public:
+    action_gate plays;
+    action_gate stops;
+    action_gate clears;
+
+    caspar::ograf::action_result play(caspar::ograf::render_target, const std::string& id, boost::json::object) override
+    {
+        plays.hold();
+        return {200, "OK", {}, 1, id};
+    }
+
+    caspar::ograf::action_result stop(caspar::ograf::render_target, const std::string& id, boost::json::object) override
+    {
+        stops.hold();
+        return {200, "OK", {}, {}, id};
+    }
+
+    std::vector<caspar::ograf::located_instance> clear(const std::vector<caspar::ograf::graphic_filter>&) override
+    {
+        clears.hold();
+        return {};
+    }
+};
+
+tcp::socket send_loopback_request(asio::io_context& io, const std::uint16_t port, const http::verb method,
+                                  const std::string& path, const std::string& body = {})
+{
+    tcp::socket socket(io);
+    socket.connect({asio::ip::address_v4::loopback(), port});
+    http::request<http::string_body> request(method, path, 11);
+    request.set(http::field::host, "127.0.0.1");
+    request.set(http::field::content_type, "application/json");
+    request.body() = body;
+    request.prepare_payload();
+    http::write(socket, request);
+    return socket;
+}
+
+http::response<http::string_body> read_loopback_response(tcp::socket& socket)
+{
+    boost::beast::flat_buffer         buffer;
+    http::response<http::string_body> response;
+    http::read(socket, buffer, response);
+    return response;
+}
+
+bool closes_without_data(tcp::socket& socket)
+{
+    socket.non_blocking(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    std::array<char, 1> byte{};
+    while (std::chrono::steady_clock::now() < deadline) {
+        boost::system::error_code error;
+        if (socket.read_some(asio::buffer(byte), error) != 0) return false;
+        if (error != asio::error::would_block && error != asio::error::try_again) {
+            return error == asio::error::eof || error == asio::error::connection_reset ||
+                   error == asio::error::connection_aborted;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    return false;
+}
+
+bool refuses_request(asio::io_context& io, const tcp::endpoint& endpoint)
+{
+    tcp::socket socket(io);
+    socket.connect(endpoint);
+    constexpr std::string_view request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    boost::system::error_code error;
+    asio::write(socket, asio::buffer(request), error);
+    return error == asio::error::connection_reset || error == asio::error::broken_pipe ||
+           error == asio::error::connection_aborted || (!error && closes_without_data(socket));
+}
+
+const std::string held_action_body = R"({"renderTarget":{"channel":1,"layer":20},"graphicInstanceId":"on-air","params":{}})";
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(api_http_reserves_stop_clear_and_status_under_saturation)
+{
+    const auto                        root = api_test_root();
+    caspar::ograf::manifest_registry  registry(root);
+    held_graphics_service             service;
+    caspar::protocol::ograf::router   router(registry, service, "/control/v2/");
+    caspar::protocol::ograf::http_server server(router, {"127.0.0.1", 0});
+    asio::io_context io;
+    const auto send = [&](http::verb method, const std::string& path, const std::string& body = {}) {
+        return send_loopback_request(io, server.port(), method, path, body);
+    };
+    const std::string renderer = "/control/v2/renderers/%63asparcg";
+    const std::string actions = renderer + "/target/graphicInstance/";
+    std::vector<tcp::socket> plays;
+    for (int i = 0; i < 4; ++i) plays.push_back(send(http::verb::post, actions + "playAction", held_action_body));
+    BOOST_REQUIRE(service.plays.wait_for_calls(4));
+
+    const auto expect_busy = [](tcp::socket socket) {
+        const auto response = read_loopback_response(socket);
+        BOOST_REQUIRE_EQUAL(response.result_int(), 500U);
+        const auto problem = boost::json::parse(response.body()).as_object();
+        BOOST_TEST(problem.at("type").as_string() == "urn:casparcg:ograf:request-capacity");
+        BOOST_TEST(problem.at("status").as_int64() == 500);
+    };
+    expect_busy(send(http::verb::post, actions + "playAction", held_action_body));
+    using caspar::protocol::ograf::request_class;
+    BOOST_CHECK(router.classify({"PUT", actions + "stopAction", held_action_body}) == request_class::normal);
+    BOOST_CHECK(router.classify({"POST", "/control/v20/renderers/casparcg/target/graphicInstance/stopAction", held_action_body})
+                == request_class::normal);
+
+    auto stop = send(http::verb::post, actions + "stopAction", held_action_body);
+    BOOST_REQUIRE(service.stops.wait_for_calls(1));
+    auto clear = send(http::verb::put, actions + "clear", R"({"filters":[]})");
+    BOOST_REQUIRE(service.clears.wait_for_calls(1));
+    expect_busy(send(http::verb::post, actions + "stopAction", held_action_body));
+    expect_busy(send(http::verb::put, actions + "clear", R"({"filters":[]})"));
+    auto status = send(http::verb::get, renderer);
+    BOOST_TEST(read_loopback_response(status).result_int() == 200U);
+
+    service.stops.release();
+    service.clears.release();
+    BOOST_TEST(read_loopback_response(stop).result_int() == 200U);
+    BOOST_TEST(read_loopback_response(clear).result_int() == 200U);
+    BOOST_TEST(service.plays.completions() == 0U);
+    service.plays.release();
+    for (auto& play : plays) BOOST_TEST(read_loopback_response(play).result_int() == 200U);
+    BOOST_TEST(service.plays.completions() == 4U);
+    BOOST_TEST(service.stops.completions() == 1U);
+    BOOST_TEST(service.clears.completions() == 1U);
+    std::filesystem::remove_all(root);
+}
+
+BOOST_AUTO_TEST_CASE(api_http_shutdown_closes_admission_and_drains_disconnected_actions)
+{
+    const auto root = api_test_root();
+    caspar::ograf::manifest_registry registry(root);
+    held_graphics_service service;
+    caspar::protocol::ograf::router router(registry, service, "/");
+    auto server = std::make_unique<caspar::protocol::ograf::http_server>(
+        router, caspar::protocol::ograf::http_server_config{"127.0.0.1", 0});
+    const auto port = server->port();
+    const tcp::endpoint endpoint(asio::ip::address_v4::loopback(), port);
+    asio::io_context io;
+    tcp::socket partial(io);
+    partial.connect(endpoint);
+    asio::write(partial, asio::buffer(std::string("GET / HTTP/1.1\r\n")));
+    const std::string action = "/renderers/casparcg/target/graphicInstance/playAction";
+    auto disconnected = send_loopback_request(io, port, http::verb::post, action, held_action_body);
+    auto connected = send_loopback_request(io, port, http::verb::post, action, held_action_body);
+    BOOST_REQUIRE(service.plays.wait_for_calls(2));
+    disconnected.close();
+
+    auto shutdown = std::async(std::launch::async, [&] { server.reset(); });
+    boost::system::error_code error;
+    std::array<char, 1> byte{};
+    BOOST_TEST(partial.read_some(asio::buffer(byte), error) == 0U);
+    BOOST_TEST(static_cast<bool>(error));
+    tcp::socket newcomer(io);
+    newcomer.connect(endpoint, error);
+    BOOST_TEST(error == asio::error::connection_refused);
+    BOOST_CHECK(shutdown.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+
+    service.plays.release();
+    const auto reply = read_loopback_response(connected);
+    BOOST_REQUIRE_EQUAL(reply.result_int(), 200U);
+    BOOST_TEST(boost::json::parse(reply.body()).as_object().at("graphicInstanceId").as_string() == "on-air");
+    shutdown.get();
+    BOOST_TEST(service.plays.completions() == 2U);
+    std::filesystem::remove_all(root);
+}
+
+BOOST_AUTO_TEST_CASE(api_http_limits_open_sessions_and_times_out_incomplete_reads)
+{
+    const auto root = api_test_root();
+    caspar::ograf::manifest_registry registry(root);
+    held_graphics_service service;
+    caspar::protocol::ograf::router router(registry, service, "/");
+    caspar::protocol::ograf::http_server_config config{"127.0.0.1", 0};
+    config.max_sessions = 1;
+    config.socket_timeout = std::chrono::milliseconds(750);
+    caspar::protocol::ograf::http_server server(router, config);
+    asio::io_context io;
+    const tcp::endpoint endpoint(asio::ip::address_v4::loopback(), server.port());
+
+    auto active = send_loopback_request(io, server.port(), http::verb::post,
+                                        "/renderers/casparcg/target/graphicInstance/playAction", held_action_body);
+    BOOST_REQUIRE(service.plays.wait_for_calls(1));
+    const bool refused = refuses_request(io, endpoint);
+    service.plays.release();
+    BOOST_TEST(refused);
+    BOOST_TEST(read_loopback_response(active).result_int() == 200U);
+    BOOST_REQUIRE(closes_without_data(active));
+
+    tcp::socket partial(io);
+    partial.connect(endpoint);
+    asio::write(partial, asio::buffer(std::string("GET / HTTP/1.1\r\n")));
+    BOOST_REQUIRE(closes_without_data(partial));
+    auto recovered = send_loopback_request(io, server.port(), http::verb::get, "/");
+    BOOST_TEST(read_loopback_response(recovered).result_int() == 200U);
+    std::filesystem::remove_all(root);
+}
+
+BOOST_AUTO_TEST_CASE(api_http_times_out_a_slow_thumbnail_write)
+{
+    constexpr std::size_t thumbnail_size = 8U * 1024U * 1024U;
+    const auto root = api_test_root();
+    add_api_graphic(root, "com.example.slow-reader", R"([{"file":"thumbnail.png"}])");
+    write_binary_file(root / "thumbnail.png", png_image_with_size(thumbnail_size));
+    caspar::ograf::manifest_registry registry(root);
+    empty_graphics_service service;
+    caspar::protocol::ograf::router router(registry, service, "/");
+    caspar::protocol::ograf::http_server_config config{"127.0.0.1", 0};
+    config.max_sessions = 1;
+    config.socket_timeout = std::chrono::seconds(2);
+    // Keep an unread response pending even when Windows buffers large loopback writes.
+    config.socket_send_buffer_bytes = 0;
+    caspar::protocol::ograf::http_server server(router, config);
+
+    asio::io_context io;
+    const tcp::endpoint endpoint(asio::ip::address_v4::loopback(), server.port());
+    tcp::socket slow_reader(io);
+    slow_reader.open(tcp::v4());
+    slow_reader.set_option(asio::socket_base::receive_buffer_size(1024));
+    slow_reader.connect(endpoint);
+    http::request<http::string_body> request(http::verb::get,
+                                             "/graphics/com.example.slow-reader/thumbnail?file=thumbnail.png", 11);
+    request.set(http::field::host, "localhost");
+    http::write(slow_reader, request);
+    boost::beast::flat_buffer pending;
+    http::response_parser<http::string_body> response;
+    http::read_header(slow_reader, pending, response);
+    BOOST_REQUIRE_EQUAL(response.get().result_int(), 200U);
+    BOOST_REQUIRE(response.content_length());
+    BOOST_TEST(*response.content_length() == thumbnail_size);
+    BOOST_REQUIRE(refuses_request(io, endpoint));
+
+    // Keep the receiver open and leave the body unread while the session expires.
+    bool recovered = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!recovered && std::chrono::steady_clock::now() < deadline) {
+        try {
+            auto probe = send_loopback_request(io, server.port(), http::verb::get, "/");
+            recovered = read_loopback_response(probe).result_int() == 200U;
+        } catch (const boost::system::system_error&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+    BOOST_TEST(recovered);
     std::filesystem::remove_all(root);
 }

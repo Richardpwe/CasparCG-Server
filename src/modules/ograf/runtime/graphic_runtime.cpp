@@ -445,7 +445,7 @@ void graphic_runtime::withdraw(const std::string& graphic_instance_id,
 action_result graphic_runtime::dispose(const std::string& graphic_instance_id, const bool force,
                                        const std::function<void()>& before_dispose)
 {
-    if (!force) reconcile_uncertain_commits();
+    if (!force) reconcile_uncertain_commits(before_dispose);
     std::shared_ptr<const void> resources;
     boost::json::object params;
     {
@@ -687,7 +687,7 @@ void graphic_runtime::rollback_commit(const std::string&                 graphic
     }
 }
 
-void graphic_runtime::reconcile_uncertain_commits()
+void graphic_runtime::reconcile_uncertain_commits(const std::function<void()>& before_step)
 {
     std::vector<uncertain_commit> pending;
     {
@@ -704,9 +704,12 @@ void graphic_runtime::reconcile_uncertain_commits()
 
     try {
         for (const auto& transaction : pending) {
+            if (before_step) before_step();
             const auto state = host_state(transaction.id);
+            if (before_step) before_step();
             if (state == "committed") {
                 rollback_commit(transaction.id, transaction.previous_instance);
+                if (before_step) before_step();
                 if (!discard(transaction.id)) {
                     throw action_error(500, "OGraf candidate discard could not be confirmed");
                 }
@@ -722,6 +725,10 @@ void graphic_runtime::reconcile_uncertain_commits()
             pending_presentations_.erase(transaction.id);
             --transaction.lifetime->pending_loads;
         }
+    } catch (const batch_interrupted&) {
+        std::lock_guard lock(mutex_);
+        reconciling_uncertain_commits_ = false;
+        throw;
     } catch (...) {
         std::lock_guard lock(mutex_);
         reconciling_uncertain_commits_ = false;

@@ -28,9 +28,11 @@
     const discarding = new Map();
     const modules = new Map();
     let nextElementName = 1;
+    let shuttingDown = false;
 
     class RendererTimeout extends Error {}
     class GraphicException extends Error {}
+    class ShutdownInterrupted extends Error {}
 
     function send(message) {
         if (!window.casparNative || typeof window.casparNative.postMessage !== "function") {
@@ -162,7 +164,10 @@
     function disposeOnce(instance, params = {}, ready = instance.loaded) {
         if (!instance.disposePromise) {
             instance.disposePromise = Promise.resolve(ready).catch(() => {})
-                .then(() => invokeGraphic(instance, "dispose", params)).then(result => {
+                .then(() => {
+                    if (shuttingDown) throw new ShutdownInterrupted("OGraf host is shutting down");
+                    return invokeGraphic(instance, "dispose", params);
+                }).then(result => {
                 if (result.statusCode < 200 || result.statusCode >= 300) instance.disposePromise = null;
                 return result;
             }, error => {
@@ -461,13 +466,16 @@
                     ok: false,
                     error: {
                         kind: error instanceof RendererTimeout ? "renderer-timeout"
-                            : error instanceof GraphicException ? "graphic-exception" : undefined,
+                            : error instanceof GraphicException ? "graphic-exception"
+                            : error instanceof ShutdownInterrupted ? "server-shutdown" : undefined,
                         message: error instanceof Error ? error.message : String(error),
                         stack: error instanceof Error ? error.stack : undefined
                     }
                 })
             );
     };
+
+    window.__casparOgraphQuiesce = function () { shuttingDown = true; };
 
     send({ type: "ready" });
 </script>
