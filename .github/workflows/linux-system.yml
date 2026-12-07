@@ -190,3 +190,23 @@ jobs:
                   ctest --test-dir build --output-on-failure
               env:
                   CI: 1
+
+    ograf-tests:
+        runs-on: ubuntu-24.04
+        steps:
+            - uses: actions/checkout@v7
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: "22"
+            - name: Install Ubuntu build dependencies
+              run: |
+                  sudo add-apt-repository --yes ppa:casparcg/ppa
+                  sudo apt-get -y install ninja-build
+                  ln -s tools/linux/deb/ubuntu-noble/debian ./
+                  sudo apt-get -y build-dep .
+            - name: Build and test OGraf
+              run: |
+                  cmake -S src -B build-ograf -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_OGRAF=ON
+                  cmake --build build-ograf --target casparcg ograf_manifest_tests
+                  ctest --test-dir build-ograf -E '^ograf[.]' --no-tests=error --output-on-failure
+                  ctest --test-dir build-ograf -R '^ograf[.]' --no-tests=error --output-on-failure

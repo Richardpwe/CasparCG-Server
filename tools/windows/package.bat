@@ -7,7 +7,10 @@ copy %1\src\shell\casparcg_auto_restart.bat "%SERVER_FOLDER%\"
 
 echo Copying documentation...
 copy %1\CHANGELOG.md "%SERVER_FOLDER%"
-copy %1\LICENSE "%SERVER_FOLDER%"
+copy %1\LICENSE "%SERVER_FOLDER%" || exit /b 1
+if /I "%ENABLE_OGRAF%"=="ON" (
+    copy %1\src\modules\ograf\spec\v1\LICENSE.ebu-ograf "%SERVER_FOLDER%" || exit /b 1
+)
 copy %1\README.md "%SERVER_FOLDER%"
 
 if exist "%MEDIA_SCANNER_FOLDER%" (

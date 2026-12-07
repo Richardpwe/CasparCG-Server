@@ -34,6 +34,20 @@ You can figure out which files you need by looking at each of the `ExternalProje
 
 6. Copy the `dist\casparcg_server.zip` file for distribution
 
+### Windows distribution with OGraf
+
+Install Node.js and add it to `PATH` to run the OGraf host tests. Run these
+PowerShell commands from the repository root to build an OGraf-enabled ZIP.
+
+```powershell
+$env:CASPARCG_ENABLE_OGRAF = 'ON'
+.\tools\windows\build.bat
+```
+
+The script recreates `dist` on each run and writes `dist\casparcg_server.zip`.
+The batch script defaults to `ENABLE_OGRAF=OFF`.
+For a direct CMake build, pass `-DENABLE_OGRAF=ON` when configuring.
+
 ## Development using Visual Studio
 
 1. Install Visual Studio 2022.
@@ -88,11 +102,16 @@ Before beginning, check the build options section below, to decide if you want t
 
 If all goes to plan, a folder called 'staging' has been created with everything you need to run CasparCG server.
 
+When OGraf is enabled, seed the cache with `jsoncons-v1.9.0.tar.gz`.
+The build checks the archive against the hash in `src/modules/ograf/CMakeLists.txt`.
+A custom mirror can serve it at `jsoncons/jsoncons-v1.9.0.tar.gz` below the mirror root.
+
 ## Build options
 
 - `-DENABLE_WEB=AUTO` (default) makes the shared CEF renderer follow `ENABLE_HTML` on each configure.
 - `-DENABLE_WEB=OFF` disables the shared renderer and its modules for the current build.
 - `-DENABLE_HTML=OFF` disables classic HTML templates.
+- `-DENABLE_OGRAF=ON` opts into native OGraf graphics. Use `-DENABLE_WEB=ON` when building OGraf without classic HTML.
 
 -DUSE_STATIC_BOOST=ON - (Linux only, default OFF) statically link against Boost.
 

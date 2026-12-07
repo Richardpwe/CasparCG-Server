@@ -65,3 +65,16 @@ jobs:
                   host: ${{ secrets.SFTP_HOST }}
                   username: ${{ secrets.SFTP_USERNAME }}
                   password: ${{ secrets.SFTP_PASSWORD }}
+
+    ograf-tests:
+        runs-on: windows-2022
+        steps:
+            - uses: actions/checkout@v7
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: "22"
+            - name: Build and test OGraf
+              run: ./tools/windows/build.bat
+              env:
+                  CI: 1
+                  CASPARCG_ENABLE_OGRAF: "ON"

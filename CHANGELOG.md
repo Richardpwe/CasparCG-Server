@@ -1,3 +1,8 @@
+CasparCG Unreleased
+==========================================
+
+* Add opt-in native OGraf v1 playout through AMCP, with visible intros, independent Play results, and protection for occupied layers.
+
 CasparCG 2.5.1 Stable
 ==========================================
 

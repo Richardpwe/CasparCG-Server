@@ -56,6 +56,9 @@ Getting Started
 Documentation
 -------------
 
+Native OGraf v1 setup and AMCP commands are documented in
+[docs/OGRAF.md](docs/OGRAF.md).
+
 The most up-to-date documentation is always available at https://casparcg.com/docs/wiki
 
 Ask questions in the forum: https://casparcgforum.org/
