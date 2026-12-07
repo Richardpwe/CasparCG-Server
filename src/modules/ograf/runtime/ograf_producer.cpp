@@ -20,10 +20,13 @@
 
 #include <common/env.h>
 #include <common/log.h>
+#include <common/os/extended_path.h>
 #include <common/os/thread.h>
 #include <common/utf.h>
 
 #ifdef _WIN32
+#include "package_publication_win.h"
+
 #include <common/os/windows/windows.h>
 #endif
 
@@ -44,6 +47,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <set>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -181,7 +185,7 @@ std::string file_url(const std::filesystem::path& path)
     }
 
 #ifdef _WIN32
-    return "file:///" + encoded;
+    return encoded.starts_with("//") ? "file:" + encoded : "file:///" + encoded;
 #else
     return "file://" + encoded;
 #endif
@@ -227,7 +231,7 @@ std::uint64_t file_hash(const std::filesystem::path& path)
 
 bool file_has_content(const std::filesystem::path& path, const std::string_view expected)
 {
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(extended_file_path(path), std::ios::binary);
     if (!input) {
         return false;
     }
@@ -240,13 +244,13 @@ const std::filesystem::path& embedded_host_path()
     static const auto path = [] {
         const std::string_view content(
             reinterpret_cast<const char*>(host::document), sizeof(host::document) - 1);
-        const auto directory = std::filesystem::weakly_canonical(
-            std::filesystem::absolute(std::filesystem::path(env::data_folder()) / L"ograf-runtime"));
+        const auto directory = std::filesystem::weakly_canonical(extended_file_path(
+            std::filesystem::absolute(std::filesystem::path(env::data_folder()) / L"ograf-runtime")));
         const auto target    = directory / u16("host-" + content_hash(content) + ".html");
-        const auto native_target = target;
+        const auto native_target = extended_file_path(target);
 
         std::error_code error;
-        std::filesystem::create_directories(directory, error);
+        std::filesystem::create_directories(extended_file_path(directory), error);
         if (error) {
             throw bridge_error("Could not create OGraf runtime directory: " + error.message());
         }
@@ -283,7 +287,7 @@ const std::filesystem::path& embedded_host_path()
             throw bridge_error("Embedded OGraf host resource is corrupt");
         }
 
-        return target;
+        return ordinary_file_path(target);
     }();
     return path;
 }
@@ -312,6 +316,15 @@ boost::json::object render_characteristics(const core::video_format_desc& format
 
 } // namespace
 
+#ifdef _WIN32
+// Only serve the embedded host and already copied assets through the native
+// long-file handler. Keep earlier snapshots available to live instances.
+struct ograf_producer::browser_files
+{
+    std::mutex                      mutex;
+    std::set<std::filesystem::path> paths;
+};
+#endif
 
 struct ograf_producer::package_cache
 {
@@ -321,7 +334,7 @@ struct ograf_producer::package_cache
     {
         std::error_code error;
         // Every live snapshot and queued retirement keeps this private cache alive.
-        std::filesystem::remove_all(path, error);
+        std::filesystem::remove_all(extended_file_path(path), error);
         if (error) {
             CASPAR_LOG(warning) << L"[ograf] Could not finish cleaning private package cache: " << path.wstring()
                                 << L" (" << error.value() << L")";
@@ -349,10 +362,17 @@ struct ograf_producer::package_snapshot
     std::shared_ptr<package_entry> entry;
     std::shared_ptr<const package_cache> cache;
     std::uint64_t generation;
+#ifdef _WIN32
+    std::shared_ptr<browser_files> browser;
+#endif
 
     ~package_snapshot()
     {
-        const auto work = std::make_shared<retirement>(std::move(entry), std::move(cache), generation);
+        const auto work = std::make_shared<retirement>(std::move(entry), std::move(cache), generation
+#ifdef _WIN32
+                                                       , std::move(browser)
+#endif
+        );
         defer_ograf_cleanup([work] { clean(work); });
     }
 
@@ -362,6 +382,9 @@ struct ograf_producer::package_snapshot
         const std::shared_ptr<package_entry> entry;
         const std::shared_ptr<const package_cache> cache;
         const std::uint64_t generation;
+#ifdef _WIN32
+        const std::shared_ptr<browser_files> browser;
+#endif
         std::filesystem::path retired{};
         std::size_t next_retry = 0;
 
@@ -374,19 +397,26 @@ struct ograf_producer::package_snapshot
                 // Until rename succeeds, each attempt must still own the stable address.
                 if (entry->generation != generation || !entry->materialized) return {};
                 auto target = cache->path / boost::uuids::to_string(boost::uuids::random_generator()());
-                fs::rename(entry->path, target, error);
+                fs::rename(extended_file_path(entry->path), extended_file_path(target), error);
                 if (error && error != std::errc::no_such_file_or_directory) {
                     // Keeping the directory intact allows an unchanged graphic to reacquire it.
                     failed_path = entry->path;
                     return error;
                 }
                 entry->materialized = false;
+#ifdef _WIN32
+                {
+                    std::lock_guard browser_lock(browser->mutex);
+                    for (const auto& [relative, hash] : entry->files)
+                        browser->paths.erase((entry->path / relative).make_preferred());
+                }
+#endif
                 if (error) return {};
                 retired = std::move(target);
             }
 
             failed_path = retired;
-            fs::remove_all(retired, error);
+            fs::remove_all(extended_file_path(retired), error);
             return error;
         }
     };
@@ -447,6 +477,22 @@ ograf_producer::ograf_producer(const spl::shared_ptr<core::frame_factory>& frame
         });
 
     const auto& host_path = embedded_host_path();
+    web::local_file_resolver resolve_local_file;
+#ifdef _WIN32
+    browser_files_ = std::make_shared<browser_files>();
+    browser_files_->paths.insert(std::filesystem::path(host_path).make_preferred());
+    resolve_local_file = [files = browser_files_](const std::filesystem::path& requested) {
+        std::lock_guard lock(files->mutex);
+        if (files->paths.contains(requested)) return requested;
+        const auto matches_windows_spelling = [&](const std::filesystem::path& path) {
+            return CompareStringOrdinal(path.c_str(), static_cast<int>(path.native().size()),
+                                        requested.c_str(), static_cast<int>(requested.native().size()), TRUE) == CSTR_EQUAL;
+        };
+        // Let the filesystem resolve an approved spelling so directories
+        // configured as case-sensitive retain their native behavior.
+        return std::ranges::any_of(files->paths, matches_windows_spelling) ? requested : std::filesystem::path();
+    };
+#endif
     const auto disposed = [runtime = std::weak_ptr(runtime_)](const std::string& id, const std::string& token) {
         const auto owner = runtime.lock();
         return owner && owner->confirm_disposed(id, token);
@@ -459,7 +505,8 @@ ograf_producer::ograf_producer(const spl::shared_ptr<core::frame_factory>& frame
         [dispatcher = dispatcher_, disposed](const std::string& message) {
             dispatcher->handle_message(message, disposed);
         },
-        access_to_public_internet);
+        access_to_public_internet,
+        std::move(resolve_local_file));
     web_ = std::shared_ptr<web::producer>(rendered);
 
 }
@@ -492,11 +539,11 @@ ograf_producer::snapshot_entry(const manifest& graphic)
 {
     namespace fs = std::filesystem;
     std::lock_guard lock(package_mutex_);
-    const auto native_source = fs::canonical(graphic.manifest_path.parent_path());
-    const auto source = native_source;
+    const auto native_source = extended_file_path(fs::canonical(extended_file_path(graphic.manifest_path.parent_path())));
+    const auto source = ordinary_file_path(native_source);
     const auto relative_main = graphic.main_path.lexically_relative(source);
-    const auto cache_root = fs::weakly_canonical(
-        fs::path(env::data_folder()) / L"ograf-runtime" / L"packages");
+    const auto cache_root = ordinary_file_path(fs::weakly_canonical(
+        extended_file_path(fs::path(env::data_folder()) / L"ograf-runtime" / L"packages")));
     if (!package_cache_)
         package_cache_ = std::make_shared<package_cache>(
             cache_root / boost::uuids::to_string(boost::uuids::random_generator()()));
@@ -504,7 +551,7 @@ ograf_producer::snapshot_entry(const manifest& graphic)
     std::map<fs::path, std::uint64_t> index;
     for (auto entry = fs::recursive_directory_iterator(native_source); entry != fs::recursive_directory_iterator(); ++entry) {
         const auto& path = entry->path();
-        if (path == cache_root || entry->is_symlink()) {
+        if (ordinary_file_path(path) == cache_root || entry->is_symlink()) {
             entry.disable_recursion_pending();
             continue;
         }
@@ -526,22 +573,40 @@ ograf_producer::snapshot_entry(const manifest& graphic)
         const auto staging = package_cache_->path / boost::uuids::to_string(boost::uuids::random_generator()());
         try {
             for (const auto& [relative, expected_hash] : entry->files) {
-                const auto copy = staging / relative;
+                const auto copy = extended_file_path(staging / relative);
                 fs::create_directories(copy.parent_path());
                 fs::copy_file(native_source / relative, copy);
                 if (file_hash(copy) != expected_hash)
                     throw bridge_error("OGraf package changed while staging assets");
             }
-            fs::remove_all(entry->path);
-            fs::rename(staging, entry->path);
+            fs::remove_all(extended_file_path(entry->path));
+#ifdef _WIN32
+            publish_package_directory(extended_file_path(staging), extended_file_path(entry->path), [](auto delay) {
+                if (producer_shutdown.load()) return false;
+                std::this_thread::sleep_for(delay);
+                return !producer_shutdown.load();
+            });
+#else
+            fs::rename(extended_file_path(staging), extended_file_path(entry->path));
+#endif
         } catch (...) {
             std::error_code error;
-            fs::remove_all(staging, error);
+            fs::remove_all(extended_file_path(staging), error);
             throw;
         }
+#ifdef _WIN32
+        {
+            std::lock_guard browser_lock(browser_files_->mutex);
+            for (const auto& [relative, hash] : entry->files)
+                browser_files_->paths.insert((entry->path / relative).make_preferred());
+        }
+#endif
         entry->materialized = true;
     }
     const auto snapshot = std::make_shared<package_snapshot>(entry, package_cache_, ++entry->generation
+#ifdef _WIN32
+                                                              , browser_files_
+#endif
     );
     entry->active = snapshot;
     return {std::move(main), snapshot};

@@ -13,6 +13,8 @@
 
 #include "schema_validator.h"
 
+#include <common/os/extended_path.h>
+
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/json/parse.hpp>
 
@@ -192,7 +194,7 @@ std::int64_t json_integer(const value& input)
 
 std::string read_file(const std::filesystem::path& path)
 {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(extended_file_path(path), std::ios::binary);
     if (!stream) {
         throw manifest_error("Could not open OGraf manifest: " + path.string());
     }
@@ -235,7 +237,7 @@ manifest parse_manifest(const std::filesystem::path& path, std::string_view cont
 
     auto& input = document.as_object();
     manifest result;
-    result.manifest_path         = path;
+    result.manifest_path         = ordinary_file_path(path);
     result.id                    = json_string(input, "id");
     result.version               = json_string(input, "version");
     result.name                  = json_string(input, "name");
@@ -260,15 +262,17 @@ manifest parse_manifest(const std::filesystem::path& path, std::string_view cont
     }
 
     std::error_code filesystem_error;
-    const auto      graphic_directory = std::filesystem::weakly_canonical(path.parent_path(), filesystem_error);
+    const auto graphic_directory = ordinary_file_path(
+        std::filesystem::weakly_canonical(extended_file_path(path).parent_path(), filesystem_error));
     if (filesystem_error) {
         throw manifest_error("Could not resolve OGraf graphic directory: " + filesystem_error.message());
     }
-    result.main_path = std::filesystem::weakly_canonical(graphic_directory / main, filesystem_error);
+    result.main_path = ordinary_file_path(
+        std::filesystem::weakly_canonical(extended_file_path(graphic_directory / main), filesystem_error));
     if (filesystem_error || !path_is_inside(graphic_directory, result.main_path)) {
         throw manifest_error("OGraf main resolves outside the graphic directory");
     }
-    if (!std::filesystem::is_regular_file(result.main_path, filesystem_error) || filesystem_error) {
+    if (!std::filesystem::is_regular_file(extended_file_path(result.main_path), filesystem_error) || filesystem_error) {
         throw manifest_error("OGraf main does not reference a readable file");
     }
 

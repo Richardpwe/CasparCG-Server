@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {cp, readFile, readdir, writeFile} from 'node:fs/promises';
-import {join, resolve} from 'node:path';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {cp, mkdir, readFile, readdir, rename, writeFile} from 'node:fs/promises';
+import {dirname, join, resolve} from 'node:path';
 import {withPlayout} from '../../web/tests/playout.mjs';
 
 const [exe, workDir, ffmpeg, exportDir] = process.argv.slice(2);
@@ -72,3 +72,81 @@ await withPlayout({exe, workDir, ffmpeg, videoMode: '1080p5000', async setup({te
     await capture('09-export-removed', pixels => pixels.picture < 10);
     console.log('Passed AMCP-only playout for', manifest.name, manifest.version);
 });
+
+if (process.platform === 'win32') {
+    const policy = spawnSync('reg.exe', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem',
+        '/v', 'LongPathsEnabled'], {encoding: 'utf8', windowsHide: true});
+    const mode = policy.stdout?.match(/LongPathsEnabled\s+REG_DWORD\s+(\S+)/)?.[1];
+    console.log('Windows LongPathsEnabled:', mode ?? 'not configured');
+
+    // Keep the config, logs and PRINT files short. The snapshot destination
+    // beneath data must exceed MAX_PATH even when the caller uses C:\temp.
+    const maxPath = 260;
+    let deepWork = join(resolve(workDir), 'windows-long-path');
+    const snapshotAsset = base => join(base, 'data', 'ograf-runtime', 'packages',
+        '0'.repeat(36), '0'.repeat(36), manifest.main);
+    while (snapshotAsset(deepWork).length < maxPath + 10) deepWork = join(deepWork, 'Produktion');
+    const template = join(deepWork, 'template');
+    const original = join(template, 'export');
+    let deepSource = 'Grafik für Köln';
+    while (join(template, deepSource, manifest.main).length < maxPath + 10) {
+        deepSource += '/Untertitel';
+    }
+
+    await withPlayout({exe, workDir: deepWork, ffmpeg, videoMode: '1080p5000', async setup() {
+        await cp(resolve(exportDir), original, {recursive: true});
+    }}, async ({amcp, capture}) => {
+        async function render(manifestPath, label, checkPicture) {
+            const added = JSON.parse(await amcp(`CG 1-20 ADD 1 "${manifestPath}" 0`, 201));
+            assert.equal(added.statusCode, 200);
+            assert.ok(added.graphicInstanceId);
+            await capture(label + '-hidden', pixels => pixels.picture < 10);
+            assert.equal(JSON.parse(await amcp('CG 1-20 PLAY 1 ' + skip, 201)).statusCode, 200);
+            await capture(label + '-on-air', checkPicture);
+            await amcp('CG 1-20 REMOVE 1', 201);
+            await capture(label + '-removed', pixels => pixels.picture < 10);
+        }
+
+        console.log('Legacy snapshot entry path length:', snapshotAsset(deepWork).length);
+        const headlineVisible = pixels => pixels.picture > 1000;
+        await render('export/' + manifests[0], '01-long-destination', headlineVisible);
+        // Moving the fixture preserves every exported byte and keeps exactly
+        // one manifest with this graphic ID in the template directory.
+        const destination = join(template, deepSource);
+        await mkdir(dirname(destination), {recursive: true});
+        await rename(original, destination);
+        console.log('Export source entry path length:', join(destination, manifest.main).length);
+        const alternateDirectorySpelling = deepSource.replace('Köln', 'KÖLN');
+        await render(alternateDirectorySpelling + '/' + manifests[0], '02-long-source-and-destination', headlineVisible);
+
+        // These paths exceed MAX_PATH inside the package alone. Shortening a
+        // temporary root cannot make a missing browser subresource pass.
+        const probe = join(template, 'asset-probe');
+        let nested = 'Bühne';
+        while (nested.length <= maxPath) nested += '/Bilder und Untertitel';
+        await mkdir(join(probe, nested), {recursive: true});
+        await writeFile(join(probe, 'Bühne.ograf.json'), JSON.stringify({
+            $schema: 'https://ograf.ebu.io/v1/specification/json-schemas/graphics/schema.json',
+            id: 'long-path-probe', name: 'Long path browser probe', main: 'entry.mjs',
+            supportsRealTime: true, supportsNonRealTime: false,
+        }));
+        await writeFile(join(probe, 'entry.mjs'), `import {imageURL} from './${nested}/mÓDUL.mjs';
+export default class extends HTMLElement {
+    async load() {
+        const partial = await fetch(imageURL, {headers: {Range: 'bytes=1-3'}});
+        if (partial.status !== 206 || await partial.text() !== 'svg') throw new Error('Could not read the asset byte range');
+        const image = new Image();
+        image.src = imageURL;
+        await image.decode();
+        this.append(image);
+    }
+    async playAction() {}
+    async dispose() {}
+}`);
+        await writeFile(join(probe, nested, 'Módul.mjs'),
+            "export const imageURL = new URL('./grünes%20Bild%23%252F%2B.svg?frame=1#paint', import.meta.url).href;");
+        await writeFile(join(probe, nested, 'Grünes Bild#%2F+.svg'),
+            '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="240"><rect width="480" height="240" fill="#32d54f"/></svg>');
+        await render('asset-probe/BÜHNE.OGRAF.JSON', '03-deep-import-and-image', pixels => pixels.green > 2000);
+    });
+}

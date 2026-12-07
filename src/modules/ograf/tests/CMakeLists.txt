@@ -10,6 +10,10 @@ add_executable(ograf_manifest_tests
 	request_policy_test.cpp
 )
 
+if (WIN32)
+    target_sources(ograf_manifest_tests PRIVATE package_publication_win_test.cpp)
+endif ()
+
 set_target_properties(ograf_manifest_tests PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON

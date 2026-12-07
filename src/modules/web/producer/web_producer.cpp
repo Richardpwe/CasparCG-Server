@@ -61,6 +61,8 @@
 #include <web/web.h>
 
 #ifdef WIN32
+#include "long_file_resource.h"
+
 #include <accelerator/d3d/d3d_device.h>
 #include <accelerator/d3d/d3d_device_context.h>
 #include <accelerator/d3d/d3d_texture2d.h>
@@ -131,6 +133,7 @@ class renderer_client
     bool                                 gpu_enabled_;
     bool                                 shared_texture_enable_;
     bool                                 access_to_public_internet_;
+    local_file_resolver                  resolve_local_file_;
     tbb::concurrent_queue<std::wstring>  javascript_before_load_;
     std::atomic<bool>                    loaded_;
     std::atomic<bool>                    not_found_;
@@ -163,7 +166,8 @@ class renderer_client
                     std::wstring                               url,
                     std::wstring                               name,
                     message_handler                            on_message,
-                    const bool                                 access_to_public_internet)
+                    const bool                                 access_to_public_internet,
+                    local_file_resolver                        resolve_local_file)
         : name_(std::move(name))
         , url_(std::move(url))
         , message_handler_(std::move(on_message))
@@ -173,6 +177,7 @@ class renderer_client
         , gpu_enabled_(gpu_enabled)
         , shared_texture_enable_(shared_texture_enable)
         , access_to_public_internet_(access_to_public_internet)
+        , resolve_local_file_(std::move(resolve_local_file))
 #ifdef WIN32
         , d3d_device_(accelerator::d3d::d3d_device::get_device())
 #endif
@@ -536,6 +541,15 @@ class renderer_client
         return allow_request(request) ? RV_CONTINUE : RV_CANCEL;
     }
 
+#ifdef WIN32
+    CefRefPtr<CefResourceHandler> GetResourceHandler(CefRefPtr<CefBrowser>,
+                                                      CefRefPtr<CefFrame>,
+                                                      CefRefPtr<CefRequest> request) override
+    {
+        return resolve_local_file_ ? long_file_resource(request, resolve_local_file_) : nullptr;
+    }
+#endif
+
     void OnLoadError(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame>   frame,
                      ErrorCode             errorCode,
@@ -703,7 +717,8 @@ class renderer_producer : public producer
                       std::wstring                                url,
                       std::wstring                                name,
                       message_handler                             on_message,
-                      const bool                                  access_to_public_internet)
+                      const bool                                  access_to_public_internet,
+                      local_file_resolver                         resolve_local_file)
         : format_desc_(format_desc)
         , url_(std::move(url))
         , name_(std::move(name))
@@ -719,7 +734,8 @@ class renderer_producer : public producer
                                           url_,
                                           name_,
                                           std::move(on_message),
-                                          access_to_public_internet);
+                                          access_to_public_internet,
+                                          std::move(resolve_local_file));
 
             CefWindowInfo window_info;
             window_info.bounds.width                 = format_desc.square_width;
@@ -814,10 +830,12 @@ spl::shared_ptr<producer> create_producer(const spl::shared_ptr<core::frame_fact
                                           std::wstring                                url,
                                           std::wstring                                name,
                                           message_handler                             on_message,
-                                          const bool                                  access_to_public_internet)
+                                          const bool                                  access_to_public_internet,
+                                          local_file_resolver                         resolve_local_file)
 {
     return spl::make_shared<renderer_producer>(
-        frame_factory, format_desc, std::move(url), std::move(name), std::move(on_message), access_to_public_internet);
+        frame_factory, format_desc, std::move(url), std::move(name), std::move(on_message), access_to_public_internet,
+        std::move(resolve_local_file));
 }
 
 } // namespace caspar::web

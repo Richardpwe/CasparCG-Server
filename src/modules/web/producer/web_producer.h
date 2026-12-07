@@ -13,12 +13,14 @@
 
 #include <core/producer/frame_producer.h>
 
+#include <filesystem>
 #include <functional>
 #include <string>
 
 namespace caspar::web {
 
 using message_handler = std::function<void(const std::string&)>;
+using local_file_resolver = std::function<std::filesystem::path(const std::filesystem::path&)>;
 
 class producer : public core::frame_producer
 {
@@ -33,6 +35,7 @@ spl::shared_ptr<producer> create_producer(const spl::shared_ptr<core::frame_fact
                                           std::wstring                                url,
                                           std::wstring                                name,
                                           message_handler                             on_message                = {},
-                                          bool                                        access_to_public_internet = true);
+                                          bool                                        access_to_public_internet = true,
+                                          local_file_resolver                         resolve_local_file        = {});
 
 } // namespace caspar::web

@@ -1,5 +1,6 @@
 #include <boost/test/unit_test.hpp>
 
+#include <common/os/extended_path.h>
 #include <modules/ograf/manifest/registry.h>
 #include <modules/ograf/manifest/schema_validator.h>
 
@@ -46,13 +47,14 @@ class registry_fixture
     ~registry_fixture()
     {
         std::error_code error;
-        std::filesystem::remove_all(root, error);
+        std::filesystem::remove_all(caspar::extended_file_path(root), error);
     }
 
     static void write(const std::filesystem::path& path, const std::string& contents)
     {
-        std::filesystem::create_directories(path.parent_path());
-        std::ofstream stream(path, std::ios::binary);
+        const auto native = caspar::extended_file_path(path);
+        std::filesystem::create_directories(native.parent_path());
+        std::ofstream stream(native, std::ios::binary);
         stream << contents;
     }
 
@@ -74,7 +76,82 @@ class registry_fixture
 
 std::atomic_uint registry_fixture::counter_ = 0;
 
+std::string long_graphic_directory()
+{
+    const std::string component(90, 'a');
+    return component + "/" + component + "/" + component;
+}
+
 } // namespace
+
+#ifdef _WIN32
+BOOST_AUTO_TEST_CASE(extended_file_paths_preserve_drive_and_unc_names)
+{
+    using namespace caspar;
+    const std::filesystem::path drive = LR"(C:\graphics\main.mjs)";
+    const std::filesystem::path unc   = LR"(\\server\share\main.mjs)";
+    BOOST_CHECK(extended_file_path(drive) == LR"(\\?\C:\graphics\main.mjs)");
+    BOOST_CHECK(extended_file_path(LR"(\\server\share\lib\..\main.mjs)") == LR"(\\?\UNC\server\share\main.mjs)");
+    BOOST_CHECK(ordinary_file_path(extended_file_path(drive)) == drive);
+    BOOST_CHECK(ordinary_file_path(extended_file_path(unc)) == unc);
+    BOOST_CHECK(extended_file_path(extended_file_path(unc)) == extended_file_path(unc));
+}
+
+BOOST_AUTO_TEST_CASE(windows_path_lookup_ignores_linked_manifest_aliases)
+{
+    registry_fixture fixture;
+    fixture.add_graphic("package", "graphic.ograf.json", "com.example.regular");
+    if (!create_manifest_symlink("graphic.ograf.json", fixture.root / "package" / "alias.ograf.json")) return;
+    std::filesystem::create_directory_symlink("package", fixture.root / "linked-directory");
+
+    caspar::ograf::manifest_registry registry(fixture.root);
+    const auto graphic = registry.find("com.example.regular");
+    BOOST_REQUIRE(graphic);
+    BOOST_CHECK(registry.find("package/graphic.ograf.json") == graphic);
+    BOOST_TEST(registry.find("package/alias.ograf.json") == nullptr);
+    BOOST_TEST(registry.find("package/alias") == nullptr);
+    BOOST_TEST(registry.find("linked-directory/graphic.ograf.json") == nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(manifest_lookup_follows_windows_unicode_case_rules_on_long_paths)
+{
+    registry_fixture fixture;
+    const auto directory = long_graphic_directory();
+    fixture.add_graphic(directory, "graphic.ograf.json", "com.example.windows-case");
+    const auto original = caspar::extended_file_path(fixture.root / directory / "graphic.ograf.json");
+    const auto name = std::filesystem::path(L"B\u00FChne.ograf.json");
+    const auto destination = caspar::extended_file_path(fixture.root / directory / name);
+    std::filesystem::rename(original, destination);
+
+    const auto query = (std::filesystem::path(directory) / L"B\u00DCHNE.OGRAF.JSON").generic_u8string();
+    BOOST_REQUIRE_GT(destination.native().size(), 260u);
+    caspar::ograf::manifest_registry registry(fixture.root);
+    const auto graphic = registry.find("com.example.windows-case");
+    BOOST_REQUIRE(graphic);
+    BOOST_CHECK(registry.find(std::string(query.begin(), query.end())) == graphic);
+
+    const auto stem_query = (std::filesystem::path(directory) / L"B\u00DCHNE").generic_u8string();
+    BOOST_CHECK(registry.find(std::string(stem_query.begin(), stem_query.end())) == graphic);
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(discover_deeply_nested_manifest_with_ordinary_metadata_paths)
+{
+    registry_fixture fixture;
+    const auto directory = long_graphic_directory();
+    fixture.add_graphic(directory, "lower-third.ograf.json", "com.example.deep");
+    const auto path = fixture.root / directory / "lower-third.ograf.json";
+    BOOST_REQUIRE_GT(path.native().size(), 260u);
+    caspar::ograf::manifest_registry registry(fixture.root);
+    const auto graphic = registry.find("com.example.deep");
+    BOOST_REQUIRE(graphic);
+    BOOST_CHECK(graphic->manifest_path == path);
+    const auto expected_main = caspar::ordinary_file_path(
+        std::filesystem::canonical(caspar::extended_file_path(path.parent_path() / "graphic.mjs")));
+    BOOST_TEST(graphic->main_path == expected_main);
+    BOOST_CHECK(registry.find(directory + "/lower-third") == graphic);
+    BOOST_CHECK(registry.errors().empty());
+}
 
 BOOST_AUTO_TEST_CASE(scan_manifests_recursively_by_id_and_path)
 {

@@ -11,6 +11,8 @@
 
 #include "registry.h"
 
+#include <common/os/extended_path.h>
+
 #include <boost/algorithm/string/predicate.hpp>
 
 #include <algorithm>
@@ -26,12 +28,7 @@ namespace {
 std::string path_key(const std::filesystem::path& path)
 {
     const auto utf8 = path.generic_u8string();
-    std::string key(utf8.begin(), utf8.end());
-#ifdef _WIN32
-    std::ranges::transform(
-        key, key.begin(), [](const unsigned char character) { return static_cast<char>(std::tolower(character)); });
-#endif
-    return key;
+    return std::string(utf8.begin(), utf8.end());
 }
 
 bool is_manifest_path(const std::filesystem::path& path)
@@ -42,7 +39,7 @@ bool is_manifest_path(const std::filesystem::path& path)
 } // namespace
 
 manifest_registry::manifest_registry(std::filesystem::path root)
-    : root_(std::move(root))
+    : root_(ordinary_file_path(extended_file_path(std::move(root))))
 {
 }
 
@@ -55,16 +52,17 @@ void manifest_registry::refresh()
     std::vector<registry_error>                                         scan_errors;
     std::vector<std::filesystem::path>                                  paths;
 
-    std::error_code                               iterator_error;
+    std::error_code iterator_error;
+    const auto native_root = extended_file_path(root_);
     std::filesystem::recursive_directory_iterator iterator(
-        root_, std::filesystem::directory_options::skip_permission_denied, iterator_error);
+        native_root, std::filesystem::directory_options::skip_permission_denied, iterator_error);
     const std::filesystem::recursive_directory_iterator end;
 
     while (!iterator_error && iterator != end) {
         std::error_code type_error;
         if (is_manifest_path(iterator->path()) &&
             std::filesystem::is_regular_file(iterator->symlink_status(type_error)) && !type_error) {
-            paths.push_back(iterator->path());
+            paths.push_back(ordinary_file_path(iterator->path()));
         }
         iterator.increment(iterator_error);
     }
@@ -78,11 +76,12 @@ void manifest_registry::refresh()
     });
     for (const auto& path : paths) {
         try {
-            std::ifstream input(path, std::ios::binary);
+            std::ifstream input(extended_file_path(path), std::ios::binary);
             if (!input) throw manifest_error("Could not read OGraf manifest");
             const std::string contents{std::istreambuf_iterator<char>(input), {}};
             auto& [cached_contents, parsed] = cache_[path];
-            if (!parsed || cached_contents != contents || !std::filesystem::is_regular_file(parsed->main_path)) {
+            if (!parsed || cached_contents != contents ||
+                !std::filesystem::is_regular_file(extended_file_path(parsed->main_path))) {
                 parsed = std::make_shared<const manifest>(parse_manifest(path, contents));
                 cached_contents = contents;
             }
@@ -103,7 +102,8 @@ void manifest_registry::refresh()
 
         const auto&     entry = entries.front();
         std::error_code relative_error;
-        const auto      relative_path = std::filesystem::relative(entry->manifest_path, root_, relative_error);
+        const auto relative_path =
+            std::filesystem::relative(extended_file_path(entry->manifest_path), native_root, relative_error);
         if (relative_error) {
             scan_errors.push_back(
                 {entry->manifest_path, "Could not make OGraf manifest path relative: " + relative_error.message()});
@@ -128,19 +128,40 @@ std::shared_ptr<const manifest> manifest_registry::find(const std::string& id_or
         return by_id->second;
     }
 
-    auto key = path_key(std::filesystem::u8path(id_or_path).lexically_normal());
-    if (const auto by_path = by_path_.find(key); by_path != by_path_.end()) {
-        return by_path->second;
-    }
-
-    if (!boost::algorithm::iends_with(key, ".ograf.json")) {
-        key += ".ograf.json";
-        if (const auto by_path = by_path_.find(key); by_path != by_path_.end()) {
-            return by_path->second;
+    const auto find_path = [&](const std::filesystem::path& path) -> std::shared_ptr<const manifest> {
+        if (const auto found = by_path_.find(path_key(path)); found != by_path_.end()) {
+            return found->second;
         }
-    }
+#ifdef _WIN32
+        if (path.empty() || path.has_root_path() || *path.begin() == L"..") return {};
+        // Resolve Windows case variants without following links missed by discovery.
+        std::error_code error;
+        const auto      native_root = extended_file_path(root_);
+        auto            native_path = native_root;
+        for (const auto& component : path.parent_path()) {
+            native_path /= component;
+            if (!std::filesystem::is_directory(std::filesystem::symlink_status(native_path, error)) || error)
+                return {};
+        }
+        native_path /= path.filename();
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(native_path, error)) || error) return {};
+        const auto canonical = std::filesystem::canonical(native_path, error);
+        if (error) return {};
+        const auto relative = std::filesystem::relative(canonical, native_root, error);
+        if (!error) {
+            if (const auto found = by_path_.find(path_key(relative)); found != by_path_.end()) {
+                return found->second;
+            }
+        }
+#endif
+        return {};
+    };
 
-    return {};
+    auto path = std::filesystem::u8path(id_or_path).lexically_normal();
+    if (auto graphic = find_path(path)) return graphic;
+    if (is_manifest_path(path)) return {};
+    path += ".ograf.json";
+    return find_path(path);
 }
 
 std::vector<registry_error> manifest_registry::errors() const
@@ -158,12 +179,13 @@ template_kind resolve_template(manifest_registry& registry, const std::string& n
     }
     if (boost::algorithm::iends_with(name, ".html")) {
         std::error_code error;
-        return std::filesystem::is_regular_file(registry.root() / std::filesystem::u8path(name), error) && !error ? template_kind::html
-                                                                                         : template_kind::none;
+        const auto path = extended_file_path(registry.root() / std::filesystem::u8path(name));
+        return std::filesystem::is_regular_file(path, error) && !error ? template_kind::html : template_kind::none;
     }
 
     std::error_code error;
-    if (std::filesystem::is_regular_file(registry.root() / std::filesystem::u8path(name + ".html"), error) && !error) {
+    const auto html_path = extended_file_path(registry.root() / std::filesystem::u8path(name + ".html"));
+    if (std::filesystem::is_regular_file(html_path, error) && !error) {
         return template_kind::html;
     }
     return registry.find(name) != nullptr ? template_kind::ograf : template_kind::none;

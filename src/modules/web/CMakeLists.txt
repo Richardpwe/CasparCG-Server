@@ -9,6 +9,10 @@ set(SOURCES
 		web.h
 )
 
+if (WIN32)
+	list(APPEND SOURCES producer/long_file_resource.cpp producer/long_file_resource.h)
+endif ()
+
 casparcg_add_library(web_policy
 	SOURCES
 		producer/request_policy.cpp

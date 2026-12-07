@@ -72,6 +72,10 @@ class ograf_producer final : public core::frame_producer
     struct package_snapshot;
     std::pair<std::filesystem::path, std::shared_ptr<const package_snapshot>> snapshot_entry(const manifest& graphic);
 
+#ifdef _WIN32
+    struct browser_files;
+    std::shared_ptr<browser_files> browser_files_;
+#endif
     std::mutex package_mutex_;
     std::shared_ptr<const package_cache> package_cache_;
     std::map<std::filesystem::path, std::vector<std::shared_ptr<package_entry>>> packages_;
